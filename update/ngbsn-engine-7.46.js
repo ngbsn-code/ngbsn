@@ -17,7 +17,7 @@
 (function (Scratch) {
   // version del motor y de la API de bloques (la que esperan los bloques del proyecto .sb3). El cargador de
   // actualizaciones (updater.js, al final) las mira antes de arrancar el motor
-  const NGBSN_ENGINE_VERSION = '7.45';
+  const NGBSN_ENGINE_VERSION = '7.46';
   const NGBSN_API_BLOQUES = 1;
   const NGBSN_ENGINE = function (Scratch) {
 
@@ -10376,11 +10376,11 @@ registerProcessor('ngbsn-out', NgbsnOut);
             hw_w16: (a, v) => { bus.write16(a >>> 0, v & 0xFFFF); },
             hw_w32: (a, v) => { bus.write32(a >>> 0, v >>> 0); },
             // lote de escrituras a la tuberia del GX desde el traductor (ppcjit.rs): pares (valor, bytes), en orden
-            // (si alguien envolvio _gxPipe, como la grabacion del modo de dos hilos, palabra a palabra para no cambiar
-            // el orden de lo que graba; si no, de una vez)
+            // (si alguien envolvio _gxPipe sin envolver tambien _gxPipeBytes, palabra a palabra para no saltarse su
+            // envoltura; la grabacion del modo de dos hilos envuelve las dos y graba el lote entero)
             gx_pipe: (p, n) => {
               const u = new Uint32Array(W.memory.buffer, p, n * 2);
-              if (bus._gxPipeBulk && !Object.prototype.hasOwnProperty.call(bus, '_gxPipe')) { bus._gxPipeBulk(u, n); return; }
+              if (bus._gxPipeBulk && (!Object.prototype.hasOwnProperty.call(bus, '_gxPipe') || Object.prototype.hasOwnProperty.call(bus, '_gxPipeBytes'))) { bus._gxPipeBulk(u, n); return; }
               for (let i = 0; i < n * 2; i += 2) bus._gxPipe(u[i], u[i + 1]);
             },
             m_sqrt: Math.sqrt
@@ -12217,7 +12217,9 @@ registerProcessor('ngbsn-out', NgbsnOut);
       u[38] = (u[38] & 0x00011040) >>> 0;
       u[33] = (((u[38] & 0x40) ? 0xFFF00000 : 0x80000000) + vec) >>> 0;
     }
-    run (n) { return this._jx ? this._jx(n >>> 0) : this._W.gk_run(n >>> 0) >>> 0; }
+    // tramos muy cortos (_eeWait y callGame van de 1 en 1) con el interprete: el traductor acaba el bloque entero y
+    // cada llamada le cuesta mas. Los dos comparten el estado (jx_run deja vaciada la tuberia del GX al volver)
+    run (n) { return this._jx && n > 16 ? this._jx(n >>> 0) : this._W.gk_run(n >>> 0) >>> 0; }
     step (op, pc) { this._W.gk_step(op >>> 0, pc >>> 0); }
   }
 
@@ -13026,6 +13028,11 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (!tmp || tmp.length < n * 4) tmp = this._pipeTmp = new Uint8Array(Math.max(n * 4, 16384));
       let L = 0;
       for (let i = 0; i < n * 2; i += 2) { const v = u[i], b = u[i + 1]; for (let j = b - 1; j >= 0; j--) tmp[L++] = (v >>> (j * 8)) & 255; }
+      this._gxPipeBytes(tmp, L);
+    }
+    // los bytes de un lote de la tuberia (en orden): a la FIFO de la RAM y al GX. Aparte para que la grabacion del modo
+    // de dos hilos (gcworker.js) pueda grabar el lote entero y el hilo de graficos repetirlo igual
+    _gxPipeBytes (tmp, L) {
       const M = this.wii ? 0x1FFFFFFF : 0x03FFFFFF;
       const f = this.pi.fifo, ram = this.ram, base = f[0] & M, end = f[1] & M;
       let wp = f[2] & M;
@@ -28087,6 +28094,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       for (let i = 0; i < E.length;) {
         const k = E[i];
         if (k === 4) { const a = E[i + 1], len = E[i + 2]; m.ram.set(new Uint8Array(E.buffer, E.byteOffset + (i + 3) * 4, len), a); i += 3 + ((len + 3) >>> 2); continue; }
+        if (k === 5) { const len = E[i + 1]; m._gxPipeBytes(new Uint8Array(E.buffer, E.byteOffset + (i + 2) * 4, len), len); i += 2 + ((len + 3) >>> 2); continue; }
         if (k === 1) m._gxPipe(E[i + 1], E[i + 2]); else if (k === 2) m.gx.cpWrite16(E[i + 1], E[i + 2]); else m._piWrite(E[i + 1], E[i + 2]);
         i += 3;
       }
@@ -28101,6 +28109,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const oPipe = m._gxPipe.bind(m), oCp = m.gx.cpWrite16.bind(m.gx), oPi = m._piWrite.bind(m);
       // el evento va despues de procesar la palabra: los parches que salgan al procesarla quedan antes en el paquete
       m._gxPipe = (v, n) => { const res = oPipe(v, n); rec(1, v, n); return res; };
+      // lote de la tuberia desde el traductor WASM (k = 5, largo y los bytes en palabras): igual que palabra a palabra,
+      // el evento va despues de procesar el lote. Durante el lote el procesador no corre, asi que la RAM que leen los
+      // parches que salgan es la misma para todo el lote y repetirlos antes de los bytes da lo mismo
+      if (m._gxPipeBytes) {
+        const oBytes = m._gxPipeBytes.bind(m);
+        m._gxPipeBytes = (src, len) => {
+          const res = oBytes(src, len);
+          const words = (len + 3) >>> 2;
+          if (evn + 2 + words > ev.length) { const nn = new Uint32Array(Math.max(ev.length * 2, evn + 2 + words + 1024)); nn.set(ev.subarray(0, evn)); ev = nn; }
+          ev[evn++] = 5; ev[evn++] = len;
+          new Uint8Array(ev.buffer, evn * 4, len).set(src.subarray(0, len));
+          evn += words;
+          return res;
+        };
+      }
       // parche: bytes de la RAM que el GX lee ahora y que el juego ha cambiado en este fotograma (k = 4, direccion,
       // largo y los bytes en palabras). Asi el hilo de graficos ve los vertices y matrices de cada momento, no los del
       // final del fotograma (Ratatouille reutiliza sus buferes: sin esto salian formas gigantes)
@@ -37612,6 +37635,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // una version nueva (al acabar la animacion de entrada) y siempre con la insignia de debajo del logo.
   const NGBSN_VERSION = NGBSN_ENGINE_VERSION;
   const NGBSN_CHANGELOG = [
+    { v: '7.46', f: '29-11-2026', t: 'GameCube: lotes del GX también con dos hilos', i: [
+      'Con el hilo de gráficos aparte (lo normal en el navegador), las órdenes que el juego manda a los gráficos ya pasan al hilo de gráficos por lotes, como en un solo hilo, en vez de palabra a palabra.',
+      'Las llamadas de una sola instrucción (cuando el juego tiene las interrupciones apagadas) van otra vez con el intérprete: con el traductor costaban más y la demo de gráficos bajaba de 60 imágenes por segundo.'] },
     { v: '7.45', f: '29-11-2026', t: 'GameCube: procesador en Rust con traductor a WebAssembly', i: [
       'El procesador de la GameCube ya va en Rust (WebAssembly): primero un intérprete (Claude y Gemini) y ahora además un traductor que convierte el código del juego en WebAssembly. En Ratatouille: 11,9 ms por fotograma frente a 17,1 con el intérprete; un bucle de prueba va a ~1000 millones de instrucciones por segundo.',
       'Las órdenes que el juego manda a los gráficos (unas 27.000 por fotograma en Ratatouille) ya no salen una a una del procesador: van por lotes, en el mismo orden.',

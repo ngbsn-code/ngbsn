@@ -1,8 +1,8 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.45",
-  "motor": "NGBSN Emulator 7.45",
+  "version": "7.46",
+  "motor": "NGBSN Emulator 7.46",
   "fecha": "2026-11-29",
   "compatibilidad": {
     "apiBloques": 1,
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.45.js",
-      "tamano": 7995617,
-      "sha256": "266ff11998c335a93095b734ac47261df0a23bc3d1df7cd1ce1eade4cc1da050"
+      "ruta": "ngbsn-engine-7.46.js",
+      "tamano": 7997849,
+      "sha256": "6e1feb6de2d056a1f925b1eb664cd00436c5b5c7051b63bdb02f925b94b498e9"
     }
   ],
-  "notas": "7.45: procesador de la GameCube en Rust con traductor a WebAssembly; ordenes al GX por lotes (Ratatouille 11,9 ms/fotograma frente a 17,1)"
+  "notas": "7.46: GameCube con dos hilos: ordenes al GX por lotes tambien entre hilos; pasos de una instruccion con el interprete"
 }
