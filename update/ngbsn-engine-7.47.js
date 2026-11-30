@@ -17,7 +17,7 @@
 (function (Scratch) {
   // version del motor y de la API de bloques (la que esperan los bloques del proyecto .sb3). El cargador de
   // actualizaciones (updater.js, al final) las mira antes de arrancar el motor
-  const NGBSN_ENGINE_VERSION = '7.46';
+  const NGBSN_ENGINE_VERSION = '7.47';
   const NGBSN_API_BLOQUES = 1;
   const NGBSN_ENGINE = function (Scratch) {
 
@@ -24580,6 +24580,10 @@ registerProcessor('ngbsn-out', NgbsnOut);
         let slot = vpool[vpoolIdx++];
         if (!slot) { const f = new Float32Array(128); slot = vpool[vpoolIdx - 1] = { f, u: new Uint32Array(f.buffer) }; }
         const OUT = slot.f; OUT.fill(0); OUT[31] = 1;
+        // los vertices se calculan segun se dibujan los triangulos y tri() deja en C las entradas y constantes de los
+        // pixeles: sin volver a poner las de los vertices, el 4.o vertice de un rectangulo leia las del pixel (pantallas
+        // de Super Mario 3D All-Stars con solo media imagen, cortada en diagonal)
+        C.AF = AIN; C.AU = AINU; C.CF = vcb.CF; C.CU = vcb.CU;
         C.OU = slot.u; C.kill = 0; C.vid = vi;
         vs.fn(C);
         verts.set(vi, OUT); return OUT;
@@ -26264,7 +26268,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     signalSyncpt (id) {
       const val = this.syncpoints[id];
       for (const [evId, entry] of this.events) {
-        if (entry.syncpt === id && val >= entry.thresh) entry.ev.signal();
+        if (entry.syncpt === id && ((val - entry.thresh) | 0) >= 0) { entry.ev.signal(); entry.waiting = false; }
       }
     }
     get cmds () {
@@ -26278,10 +26282,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         11: ctx => { ctx.w32(this.ioctl(ctx, ctx.u32(0), ctx.u32(4), 2)); }, 12: ctx => { ctx.w32(this.ioctl(ctx, ctx.u32(0), ctx.u32(4), 3)); },
         2: ctx => { this.fds.delete(ctx.u32(0)); ctx.w32(0); },
         3: ctx => ctx.w32(0),
-        4: ctx => {
-          const evId = ctx.u32(0);
-          let entry = this.events.get(evId);
-          if (!entry) { entry = { ev: sys.newEvent(false), syncpt: 0, thresh: 0 }; this.events.set(evId, entry); }
+        4: ctx => {                                          // QueryEvent (fd, id de evento)
+          // nvhost-ctrl: la ranura de EVENT_REGISTER / EVENT_WAIT (bits bajos; libnx anade 0x10000000). Otros
+          // dispositivos (avisos de error del canal de la GPU): aparte, sin syncpoint. Antes se buscaba por el fd
+          const fd = ctx.u32(0), id = ctx.u32(4);
+          let entry;
+          if (this.fds.get(fd) === '/dev/nvhost-ctrl') {
+            let slot = id & 0xFFFF; if (!this.events.has(slot) && this.events.has(id & 0x3F)) slot = id & 0x3F;
+            entry = this.events.get(slot);
+            if (!entry) { entry = { ev: sys.newEvent(false), syncpt: -1, thresh: 0, waiting: false }; this.events.set(slot & 63, entry); }
+          } else {
+            const D = this.devEvents || (this.devEvents = new Map()), k = fd + ':' + id;
+            entry = D.get(k); if (!entry) { entry = { ev: sys.newEvent(false) }; D.set(k, entry); }
+          }
           ctx.copy.push(sys.newHandle(entry.ev.r));
           ctx.w32(0);
         },
@@ -26492,21 +26505,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       } else if (path === '/dev/nvhost-ctrl') {
         if (nr === 0x1B) {                                     // GET_CONFIG: no hay
           return 0x30006;
-        } else if (nr === 0x1F) {                               // SYNCPT_ALLOC_EVENT (0xC004001F)
-          const syncpt = dv.getUint32(0, true) & 63;
-          this.nextEv = ((this.nextEv || 0) + 1) & 0x3F;
-          const evId = this.nextEv;
-          let entry = this.events.get(evId);
-          if (!entry) { entry = { ev: sys.newEvent(false), syncpt, thresh: 0 }; this.events.set(evId, entry); }
-          else entry.syncpt = syncpt;
-          dv.setUint32(0, evId, true);
-        } else if (nr === 0x1E || nr === 0x1D) {                 // SYNCPT_WAIT_EVENT_EX / WAIT_EVENT (0xC010001E)
-          const syncpt = dv.getUint32(0, true) & 63;
-          const thresh = dv.getUint32(4, true);
-          const cur = this.syncpoints[syncpt] || 1000;
-          dv.setUint32(12, cur, true);
-          let entry = this.events.get(syncpt);
-          if (entry) { entry.thresh = thresh; if (cur >= thresh) entry.ev.signal(); }
+        } else if (nr === 0x1F) {                               // EVENT_REGISTER (0xC004001F): el juego elige la ranura
+          const slot = dv.getUint32(0, true);
+          if (slot >= 64) { ctx.writeBuf(0, b); return 4; }    // BadParameter
+          const entry = this.events.get(slot);
+          if (!entry) this.events.set(slot, { ev: sys.newEvent(false), syncpt: -1, thresh: 0, waiting: false });
+          else { entry.syncpt = -1; entry.waiting = false; }
+        } else if (nr === 0x1E || nr === 0x1D) {                 // EVENT_WAIT_ASYNC / EVENT_WAIT: valla (id, valor), plazo, ranura
+          // Como el nvservices de la consola: si la valla ya se cumplio, Success con el valor actual. Si no, se arma un
+          // evento (ASYNC: la ranura que da el juego; si no, una libre) que se señala cuando el syncpoint llegue, y se
+          // devuelve Timeout: el juego espera ese evento. Antes se devolvia Success siempre (con la ranura mal buscada):
+          // con el video del menu de Super Mario 3D All-Stars, cuyas vallas llegan mas tarde, el juego se quedaba parado
+          const syncpt = dv.getUint32(0, true) & 63, thresh = dv.getUint32(4, true), timeout = dv.getInt32(8, true);
+          const cur = (this.syncpoints[syncpt] || 1000) >>> 0;
+          if (thresh === 0 || ((cur - thresh) | 0) >= 0) { dv.setUint32(12, cur, true); ctx.writeBuf(0, b); return 0; }
+          if (timeout === 0) { ctx.writeBuf(0, b); return 5; }  // Timeout sin esperar
+          let slot = -1;
+          if (nr === 0x1E) slot = dv.getUint32(12, true) & 0xFFFF;
+          else {
+            const want = dv.getUint32(12, true) & 0xFFFF, e0 = this.events.get(want);
+            if (e0 && !e0.waiting) slot = want;
+            else { for (const [k, e] of this.events) if (!e.waiting) { slot = k; break; } }
+            if (slot < 0) { slot = 0; while (this.events.has(slot) && slot < 64) slot++; }
+          }
+          if (slot >= 64) { ctx.writeBuf(0, b); return 4; }
+          let entry = this.events.get(slot);
+          if (!entry) { entry = { ev: sys.newEvent(false), syncpt: -1, thresh: 0, waiting: false }; this.events.set(slot, entry); }
+          entry.syncpt = syncpt; entry.thresh = thresh; entry.waiting = true;
+          dv.setUint32(12, ((syncpt << 16) | slot) >>> 0, true);
+          ctx.writeBuf(0, b);
+          return 5;
         } else if (nr === 0x14) {                               // SYNCPT_READ
           const id = dv.getUint32(0, true) & 63;
           dv.setUint32(4, this.syncpoints[id] || 1000, true);
@@ -26522,8 +26550,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           const evId = dv.getUint32(0, true) & 63;
           const entry = this.events.get(evId);
           if (entry && entry.ev) entry.ev.signal();
-        } else if (nr === 0x20 || nr === 0x21) {                 // SYNCPT_FREE_EVENT / FREE_EVENTS (0xC0040020, 0xC0080021)
+        } else if (nr === 0x20 || nr === 0x21) {                 // EVENT_UNREGISTER / UNREGISTER_BATCH (0xC0040020, 0xC0080021)
           if (nr === 0x20) this.events.delete(dv.getUint32(0, true) & 63);
+          else { const lo = dv.getUint32(0, true), hi = dv.getUint32(4, true); for (let k = 0; k < 64; k++) if ((k < 32 ? lo >>> k : hi >>> (k - 32)) & 1) this.events.delete(k); }
         } else this.warn(path, rq);
       } else if (path === '/dev/nvhost-as-gpu') {
         if (nr === 2) {                                        // ALLOC_SPACE: direccion de la GPU (soporta FIXED_OFFSET y alineacion)
@@ -27555,7 +27584,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (const n of ['usb:ds', 'usb:hs']) this.addService(n, () => nxStub(n, { 0: () => 0 }));
     for (const n of ['wlan:inf', 'wlan:l', 'wlan:sg']) this.addService(n, () => nxStub(n, { 0: () => 0 }));
     for (const n of ['btm', 'btm:u']) this.addService(n, () => nxStub(n, { 0: () => 0 }));
-    this.addService('mm:u', () => nxStub('mm:u', { 0: () => 0, 1: () => 0, 2: () => 0, 3: ctx => ctx.w32(0), 4: ctx => ctx.w32(1), 5: () => 0, 6: () => 0, 7: ctx => ctx.w32(0) }));
+    // mm:u (reloj de NVDEC/VIC...): SetAndWait guarda la velocidad pedida y Get la devuelve (antes 0: el reproductor de
+    // video veia el reloj del decodificador parado). 0/4 Initialize, 1/5 Finalize, 2/6 SetAndWait, 3/7 Get (Old: por modulo)
+    this.addService('mm:u', () => {
+      const rate = new Map(); let next = 1;
+      return nxStub('mm:u', { 0: () => 0, 1: () => 0, 2: ctx => { rate.set('m' + ctx.u32(0), ctx.u32(4)); }, 3: ctx => ctx.w32(rate.get('m' + ctx.u32(0)) || 0),
+        4: ctx => ctx.w32(next++), 5: ctx => { rate.delete('r' + ctx.u32(0)); }, 6: ctx => { rate.set('r' + ctx.u32(0), ctx.u32(4)); }, 7: ctx => ctx.w32(rate.get('r' + ctx.u32(0)) || 0) });
+    });
     for (const n of ['prepo:u', 'prepo:a', 'prepo:a2', 'prepo:m', 'prepo:s']) this.addService(n, () => nxStub(n, { 10100: () => 0, 10101: () => 0, 10102: () => 0, 10103: () => 0, 10200: () => 0, 10300: () => 0 }));
     for (const n of ['ldr:ro', 'ro:1']) this.addService(n, () => ({
       name: n,
@@ -37635,6 +37670,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // una version nueva (al acabar la animacion de entrada) y siempre con la insignia de debajo del logo.
   const NGBSN_VERSION = NGBSN_ENGINE_VERSION;
   const NGBSN_CHANGELOG = [
+    { v: '7.47', f: '29-11-2026', t: 'Switch: imagen y video', i: [
+      'Dibujo por software (sin WebGL): las pasadas que cubren toda la pantalla ya no salen cortadas en diagonal. En Super Mario 3D All-Stars el titulo y el menu se ven enteros.',
+      'Esperas a la GPU y al video (nvhost-ctrl): los avisos se registran, se esperan y se piden como en la consola. Antes el juego podia quedarse esperando un aviso que no llegaba.',
+      'Servicio multimedia (mm:u): devuelve la velocidad pedida para el decodificador de video en vez de 0.',
+      'Sin resolver: el video de la parte de arriba del menu de Super Mario 3D All-Stars sigue negro (el reproductor se para tras unas 10 imagenes).'] },
     { v: '7.46', f: '29-11-2026', t: 'GameCube: lotes del GX también con dos hilos', i: [
       'Con el hilo de gráficos aparte (lo normal en el navegador), las órdenes que el juego manda a los gráficos ya pasan al hilo de gráficos por lotes, como en un solo hilo, en vez de palabra a palabra.',
       'Las llamadas de una sola instrucción (cuando el juego tiene las interrupciones apagadas) van otra vez con el intérprete: con el traductor costaban más y la demo de gráficos bajaba de 60 imágenes por segundo.'] },

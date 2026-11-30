@@ -1,8 +1,8 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.46",
-  "motor": "NGBSN Emulator 7.46",
+  "version": "7.47",
+  "motor": "NGBSN Emulator 7.47",
   "fecha": "2026-11-29",
   "compatibilidad": {
     "apiBloques": 1,
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.46.js",
-      "tamano": 7997849,
-      "sha256": "6e1feb6de2d056a1f925b1eb664cd00436c5b5c7051b63bdb02f925b94b498e9"
+      "ruta": "ngbsn-engine-7.47.js",
+      "tamano": 8001862,
+      "sha256": "b3d7e429f1f46676c62861d58d72bb8686f8f9167da90cf8156e0ab9717a6dce"
     }
   ],
-  "notas": "7.46: GameCube con dos hilos: ordenes al GX por lotes tambien entre hilos; pasos de una instruccion con el interprete"
+  "notas": "7.47: Switch - imagen por software sin corte en diagonal, avisos de GPU/video (nvhost-ctrl) y mm:u como la consola"
 }
