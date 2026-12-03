@@ -1,9 +1,9 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.47",
-  "motor": "NGBSN Emulator 7.47",
-  "fecha": "2026-11-29",
+  "version": "7.48",
+  "motor": "NGBSN Emulator 7.48",
+  "fecha": "2026-12-03",
   "compatibilidad": {
     "apiBloques": 1,
     "sb3Minimo": null
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.47.js",
-      "tamano": 8001862,
-      "sha256": "b3d7e429f1f46676c62861d58d72bb8686f8f9167da90cf8156e0ab9717a6dce"
+      "ruta": "ngbsn-engine-7.48.js",
+      "tamano": 8003366,
+      "sha256": "8e861aaeb9a7445d25089ec1dbd1ac3f68edff7144aca0904d9403b73242e4e6"
     }
   ],
-  "notas": "7.47: Switch - imagen por software sin corte en diagonal, avisos de GPU/video (nvhost-ctrl) y mm:u como la consola"
+  "notas": "7.48: GameCube - homebrew con libogc (ClassiCube): sin desbordamiento de pila en direcciones sin aparato y con las interrupciones de pantalla de la consola en los .dol"
 }

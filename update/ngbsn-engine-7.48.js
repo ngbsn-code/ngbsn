@@ -17,7 +17,7 @@
 (function (Scratch) {
   // version del motor y de la API de bloques (la que esperan los bloques del proyecto .sb3). El cargador de
   // actualizaciones (updater.js, al final) las mira antes de arrancar el motor
-  const NGBSN_ENGINE_VERSION = '7.47';
+  const NGBSN_ENGINE_VERSION = '7.48';
   const NGBSN_API_BLOQUES = 1;
   const NGBSN_ENGINE = function (Scratch) {
 
@@ -12969,8 +12969,10 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (o < 0x80) return this.gx.cpRead16(o);             // CP
       if (o >= 0x1000 && o < 0x1100) return this.gx.peRead16(o - 0x1000);   // PE
       if (o >= 0x5000 && o < 0x5040) return this._dspRead16(o - 0x5000);
-      if (o >= 0x3000 && o < 0x3100 || o >= 0x6000 && o < 0x7000) { const v = this.hwRead32(a & ~3); return a & 2 ? v & 0xFFFF : v >>> 16; }
-      return 0;
+      // solo los tramos que hwRead32 conoce (PI, DI, SI, EXI, AI): con todo 0x6000-0x6FFF, una direccion sin aparato
+      // (ClassiCube lee 0xCC00688C) hacia que cada una llamase a la otra sin fin ("Maximum call stack size exceeded")
+      if ((o >= 0x3000 && o < 0x3100) || (o >= 0x6000 && o < 0x6040) || (o >= 0x6400 && o < 0x6500) || (o >= 0x6800 && o < 0x6840) || (o >= 0x6C00 && o < 0x6C20)) { const v = this.hwRead32(a & ~3); return a & 2 ? v & 0xFFFF : v >>> 16; }
+      return 0;                                           // sin aparato: 0
     }
 
     hwWrite32 (a, v) {
@@ -12996,7 +12998,9 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (o < 0x80) return this.gx.cpWrite16(o, v);           // CP
       if (o >= 0x8000 && o < 0x9000) return this._gxPipe(v, 2);
       if (o >= 0x1000 && o < 0x1100) return this.gx.peWrite16(o - 0x1000, v);
-      if (o >= 0x3000 && o < 0x3100 || o >= 0x6000 && o < 0x7000) {   // registros de 32 bits escritos a medias
+      // registros de 32 bits escritos a medias (solo los tramos de hwWrite32: con todo 0x6000-0x6FFF, una direccion sin
+      // aparato hacia que hwWrite16 y hwWrite32 se llamasen sin fin, como en la lectura)
+      if ((o >= 0x3000 && o < 0x3100) || (o >= 0x6000 && o < 0x6040) || (o >= 0x6400 && o < 0x6500) || (o >= 0x6800 && o < 0x6840) || (o >= 0x6C00 && o < 0x6C20)) {
         const cur = this.hwRead32(a & ~3);
         this.hwWrite32(a & ~3, a & 2 ? ((cur & 0xFFFF0000) | v) >>> 0 : ((v << 16) | (cur & 0xFFFF)) >>> 0);
       }
@@ -14104,7 +14108,9 @@ registerProcessor('ngbsn-out', NgbsnOut);
       this.write16(0x800030E6, 0x8000);
       this.vi[0] = isPal ? 0x11F5 : 0x0F06;
       this.vi[1] = isPal ? 0x0101 : 0x0001;
-      if (head && !(head[0] === 0x4E && head[1] === 0x47)) {
+      // interrupciones de pantalla DI0/DI1 como las deja la IPL. Tambien con un .dol suelto: libogc (homebrew como
+      // ClassiCube) ve el VI ya encendido, se salta su __VIInit y espera la retrazada (VIDEO_WaitVSync) para siempre
+      if (!head || !(head[0] === 0x4E && head[1] === 0x47)) {
         this.vi[0x18] = 0x1001; this.vi[0x19] = 0x0001;
         this.vi[0x1A] = isPal ? 0x1139 : 0x1107; this.vi[0x1B] = 0x0001;
       }
@@ -37670,6 +37676,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // una version nueva (al acabar la animacion de entrada) y siempre con la insignia de debajo del logo.
   const NGBSN_VERSION = NGBSN_ENGINE_VERSION;
   const NGBSN_CHANGELOG = [
+    { v: '7.48', f: '03-12-2026', t: 'GameCube: homebrew con libogc (ClassiCube)', i: [
+      'Arreglado "Maximum call stack size exceeded" al leer o escribir una direccion del hardware sin aparato (ClassiCube lee 0xCC00688C): ahora da 0, como la consola.',
+      'Los .dol sueltos arrancan con las interrupciones de pantalla que deja la consola al encenderse: los programas hechos con libogc ya no se quedan esperando la primera imagen.',
+      'ClassiCube llega a su lanzador. Sin tarjeta SD guarda en memoria temporal, y la descarga de recursos necesita red, que la GameCube emulada no tiene.'] },
     { v: '7.47', f: '29-11-2026', t: 'Switch: imagen y video', i: [
       'Dibujo por software (sin WebGL): las pasadas que cubren toda la pantalla ya no salen cortadas en diagonal. En Super Mario 3D All-Stars el titulo y el menu se ven enteros.',
       'Esperas a la GPU y al video (nvhost-ctrl): los avisos se registran, se esperan y se piden como en la consola. Antes el juego podia quedarse esperando un aviso que no llegaba.',
