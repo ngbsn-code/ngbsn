@@ -17,7 +17,7 @@
 (function (Scratch) {
   // version del motor y de la API de bloques (la que esperan los bloques del proyecto .sb3). El cargador de
   // actualizaciones (updater.js, al final) las mira antes de arrancar el motor
-  const NGBSN_ENGINE_VERSION = '7.48';
+  const NGBSN_ENGINE_VERSION = '7.49';
   const NGBSN_API_BLOQUES = 1;
   const NGBSN_ENGINE = function (Scratch) {
 
@@ -14135,6 +14135,11 @@ registerProcessor('ngbsn-out', NgbsnOut);
     // arrancar un .dol suelto (homebrew)
     bootDol (bytes) {
       this.reset(); this.reader = null; this._lowMem(null);
+      // ClassiCube con tarjeta SD: que pida por http:// lo que tiene en https:// (la consola emulada no puede abrir
+      // conexiones cifradas; la red virtual, gcnet.js, lo descarga despues por https desde el navegador)
+      if (this.sd && this.sd.ensureOption) {
+        try { if (new TextDecoder('latin1').decode(bytes).indexOf('Starting ClassiCube') >= 0) this.sd.ensureOption('/ClassiCube/options.txt', 'http-no-https', 'true'); } catch (e) { /* SD sin formato valido: nada */ }
+      }
       this._start(this._loadDol(bytes));
     }
     // arrancar un disco (.iso/.gcm/.rvz): lee la cabecera, el DOL y la FST con reader(off, n) -> Uint8Array o Promise
@@ -14180,7 +14185,16 @@ registerProcessor('ngbsn-out', NgbsnOut);
       for (let line = this.curLine || 0; line < totalLines; line++) {
         this.curLine = line;
         // lo que el JIT se paso en la linea anterior (el ultimo bloque va entero) se descuenta de esta
-        { const want = this.lineInstr - (this.lineDebt || 0); if (want > 0) { const ran = c.run(want); this.lineDebt = ran > want ? ran - want : 0; } else this.lineDebt = -want; }
+        {
+          const want = this.lineInstr - (this.lineDebt || 0);
+          if (want > 0) {
+            // CPU en reposo (bit POW del MSR, con interrupciones activas): la de verdad se para hasta la siguiente
+            // interrupcion. Pasa el tiempo de la linea sin ejecutar el bucle de espera (libogc: ClassiCube pasa ahi casi
+            // toda la linea; su red y sus temporizadores van con el tiempo de la consola y asi corren mucho mas)
+            if ((c.msr & 0x48000) === 0x48000 && !c.halted) { c.instr += want; this.lineDebt = 0; }
+            else { const ran = c.run(want); this.lineDebt = ran > want ? ran - want : 0; }
+          } else this.lineDebt = -want;
+        }
         const ticks = Math.floor((c.instr - c.tbSync) * c.tbRate);
         c.tb += ticks; c.tbSync += ticks / c.tbRate;
         const was = c.dec | 0; c.dec = (c.dec - ticks) >>> 0;
@@ -14197,6 +14211,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
         }
       }
       this.curLine = 0;                                   // (los fotogramas se cuentan en _viLine: uno por cada vuelta del VI)
+      if (this.bba) this.bba.tick();                      // red virtual: respuestas que han llegado y reenvios (gcnet.js)
       if (this.pikSpawn) this._pikminSpawn();
       return true;
     }
@@ -17947,6 +17962,10 @@ registerProcessor('ngbsn-out', NgbsnOut);
       this.exi = [0, 1, 2].map(() => ({ csr: 0, mar: 0, len: 0, cr: 0, data: 0, dev: null }));
       if (!this.card) this.card = new GcMemCard(16);
       if (!this.ipl) this.ipl = new GcIpl();
+      // adaptador de red (BBA) en el canal 0, chip 2: solo GameCube; GCEMU.net = false lo quita
+      if (!this.bba && !this.wii && typeof GcBba !== 'undefined' && !(typeof GCEMU !== 'undefined' && GCEMU.net === false)) this.bba = new GcBba(this);
+      // tarjeta SD en la ranura B (gcsd.js): la usan programas hechos con libogc (ClassiCube); GCEMU.sd = false la quita
+      if (!this.sd && !this.wii && typeof GcSdCard !== 'undefined' && !(typeof GCEMU !== 'undefined' && GCEMU.sd === false)) this.sd = new GcSdCard();
       this.card.select(); this.card.intSet = 0;
     },
 
@@ -18043,12 +18062,14 @@ registerProcessor('ngbsn-out', NgbsnOut);
     _exiDev (k, cs) {
       if (k === 0 && cs === 1) return this.card;
       if (k === 0 && cs === 2) return this.ipl;
+      if (k === 0 && cs === 4) return this.bba || null;     // adaptador de red (gcnet.js)
+      if (k === 1 && cs === 1) return this.sd || null;      // tarjeta SD en la ranura B (gcsd.js)
       return null;
     },
     _exiRead (o) {
       const k = (o / 0x14) | 0, c = this.exi[k], r = o % 0x14;
       if (!c) return 0;
-      if (r === 0) return (c.csr | (k === 0 && this.card ? 0x1000 : 0)) >>> 0;     // EXT: hay tarjeta en la ranura A
+      if (r === 0) return (c.csr | ((k === 0 && this.card) || (k === 1 && this.sd) ? 0x1000 : 0)) >>> 0;     // EXT: hay tarjeta en la ranura A (o la SD en la B)
       return r === 4 ? c.mar : r === 8 ? c.len : r === 12 ? c.cr : c.data;
     },
     _exiWrite (o, v) {
@@ -18080,7 +18101,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
             if (!dev) { if (rw !== 1) c.data = 0xFFFFFFFF; }
             else {
               let out = 0;
-              for (let i = 0; i < n; i++) out = (out << 8) | dev.byte(rw === 0 ? 0 : (c.data >>> (24 - i * 8)) & 255);
+              for (let i = 0; i < n; i++) out = (out << 8) | dev.byte(rw === 0 ? 0 : (c.data >>> (24 - i * 8)) & 255, rw);   // rw: 0 leer, 1 escribir (la SD lo necesita)
               if (rw !== 1) c.data = (out << ((4 - n) * 8)) >>> 0;
             }
           }
@@ -18090,12 +18111,791 @@ registerProcessor('ngbsn-out', NgbsnOut);
       } else c.data = v >>> 0;
     },
     _exiTick () { if (this.card && this.card.wait && this.card.tick()) { this.exi[0].csr |= 0x2; this._exiIrq(); } },
-    _exiIrq () { let on = false; for (const c of this.exi) if (((c.csr & 0x2) && (c.csr & 0x1)) || ((c.csr & 0x8) && (c.csr & 0x4)) || ((c.csr & 0x800) && (c.csr & 0x400))) on = true; if (on) this.raise(PI_EXI); else this.clear(PI_EXI); }
+    _exiIrq () { if (this.bba && this.bba.irqLevel()) this.exi[2].csr |= 0x2;   // el aviso del adaptador de red llega por el canal 2
+      let on = false; for (const c of this.exi) if (((c.csr & 0x2) && (c.csr & 0x1)) || ((c.csr & 0x8) && (c.csr & 0x4)) || ((c.csr & 0x800) && (c.csr & 0x400))) on = true; if (on) this.raise(PI_EXI); else this.clear(PI_EXI); }
   });
 
-    return { GcMachine, gcDisc, gcHeader, gcBannerCanvas, GCEMU };
+
+  // ================================================================== GameCube: adaptador de red (BBA) y red virtual
+  // El adaptador de banda ancha (DOL-015, chip Macronix MX98730) va en el EXI: canal 0, chip 2; su aviso de
+  // interrupcion llega por el canal 2. Se emula como Dolphin (EXI_DeviceEthernet): ordenes del EXI (identificador,
+  // mascara y estado de interrupcion...) y del MX (registros y memoria del chip, 16 paginas de 256 bytes: la 0 para
+  // enviar, la 1 a la 0xF como anillo de recepcion). Enviar: el juego llena la FIFO (WRTXFIFOD) y pone ST1 en NCRA.
+  // Recibir: cada paquete va al anillo con un descriptor de 4 bytes (estado, largo + 4, pagina siguiente).
+  //
+  // Detras del adaptador hay una red virtual (como el "slirp" de QEMU): un router en 10.0.2.2 que contesta ARP, da
+  // la direccion 10.0.2.15 por DHCP, resuelve nombres (DNS en 10.0.2.3, con direcciones inventadas 10.0.3.x) y acepta
+  // conexiones TCP al puerto 80. Cada peticion HTTP que manda el juego se descarga con fetch() del navegador y la
+  // respuesta vuelve al juego por la misma conexion. El navegador no deja abrir otras conexiones (ni TCP ni UDP), asi
+  // que el resto de puertos se rechaza. http:// se pide como https:// (una pagina https no puede pedir http://); si el
+  // servidor no lo permite desde el navegador (sin cabeceras CORS) se prueba el intermediario de GCEMU.netProxy
+  // (prefijo al que se anade la direccion codificada), si el usuario lo ha puesto.
+
+  const BBA_NCRA = 0x00, BBA_NCRB = 0x01, BBA_LTPS = 0x04, BBA_LRPS = 0x05, BBA_IMR = 0x08, BBA_IR = 0x09, BBA_BP = 0x0a;
+  const BBA_RWP = 0x16, BBA_RRP = 0x18, BBA_RHBP = 0x1a, BBA_PAR = 0x20, BBA_NWAYC = 0x30, BBA_NWAYS = 0x31;
+  const BBA_MISC = 0x3d, BBA_TXFIFOCNT = 0x3e, BBA_WRTXFIFOD = 0x48, BBA_MISC2 = 0x50;
+  const NCRA_RESET = 0x01, NCRA_ST0 = 0x02, NCRA_ST1 = 0x04, NCRA_SR = 0x08;
+  const NCRB_PR = 0x01, NCRB_PM = 0x04, NCRB_AB = 0x10;
+  const INT_R = 0x02, INT_T = 0x04, INT_RBF = 0x80;
+  const EXI_TRANSFER = 0x80;                                // estado de interrupcion del EXI: "el GMAC tiene algo"
+  const BBA_EXI_ID = 0x04020200, BBA_TXFIFO = 1518;
+
+  class GcBba {
+    constructor (m) {
+      this.m = m;
+      // registros en 0x000-0x0FF y memoria de paquetes en las paginas 1 a 0x10 (0x100-0x10FF); pasado el final da la vuelta
+      // a la pagina 1: la libogc antigua (ClassiCube) usa el anillo 1..0x10 y lee cada paquete seguido aunque pase del final
+      this.mem = new Uint8Array(0x1100);
+      this.tx = new Uint8Array(BBA_TXFIFO + 64);
+      this.int = 0; this.intMask = 0; this.revid = 0xF0;
+      this.rxq = [];                                        // paquetes para el juego que aun no caben en el anillo
+      this.net = new GcNetRouter(this);
+      this.reset();
+      // MAC de Nintendo (00:09:BF) con el resto al azar, una por consola emulada
+      const mac = [0x00, 0x09, 0xBF, (Math.random() * 256) | 0, (Math.random() * 256) | 0, (Math.random() * 256) | 0];
+      this.mem.set(mac, BBA_PAR);
+      this.select();
+    }
+    reset () {
+      this.mem.fill(0, 0, 0x100);
+      this.mem[BBA_NCRB] = NCRB_PR; this.mem[BBA_NWAYC] = 0x80 | 0x04; this.mem[BBA_MISC] = 0x04 | 0x08 | 0x10 | 0x20;
+      this.mem[BBA_NWAYS] = 0x02 | 0x04 | 0x10 | 0x08;        // enlace de 100 Mbit establecido (como Dolphin)
+    }
+    get mac () { return this.mem.subarray(BBA_PAR, BBA_PAR + 6); }
+    ma (a) { a &= 0xFFFF; return a < 0x1100 ? a : 0x100 + ((a - 0x100) % 0x1000); }   // direccion MX -> memoria
+    p16 (i) { return this.mem[i] | (this.mem[i + 1] << 8); }      // punteros de pagina (en el chip, little endian)
+    s16 (i, v) { this.mem[i] = v & 255; this.mem[i + 1] = (v >> 8) & 255; }
+    irqLevel () { return (this.int & this.intMask) !== 0; }
+
+    // ---- EXI: seleccion de chip y bytes
+    select () { this.hdr = []; this.mx = false; this.write = false; this.addr = 0; this.rdIdx = 0; }
+    deselect () { this.hdr = []; return false; }
+    byte (v) {
+      if (this.hdr.length < (this.hdr.length ? (this.hdr[0] & 0x80 ? 4 : 2) : 1)) {   // cabecera: 2 bytes (EXI) o 4 (MX)
+        this.hdr.push(v & 255);
+        const need = this.hdr[0] & 0x80 ? 4 : 2;
+        if (this.hdr.length === need) {
+          const h = this.hdr;
+          this.mx = !!(h[0] & 0x80);
+          this.write = !!(h[0] & 0x40);
+          this.addr = this.mx ? (((h[1] << 8) | h[2]) & 0xFFFF) : (h[0] & 0x3F);
+          this.rdIdx = 0;
+        }
+        return 0;
+      }
+      if (this.write) { if (this.mx) this.mxWrite(v & 255); else this.exiWrite(v & 255); return 0; }
+      return this.mx ? this.mem[this.ma(this.addr++)] : this.exiRead();
+    }
+    dmaWrite (ram, mar, len) {                              // la consola manda datos (DMA): solo a la FIFO de envio
+      if (this.mx && this.write && this.addr === BBA_WRTXFIFOD) for (let i = 0; i < len; i++) this.fifoPush(ram[mar + i]);
+      else for (let i = 0; i < len; i++) this.byte(ram[mar + i]);
+    }
+    dmaRead (ram, mar, len) {                               // la consola lee (DMA): memoria del chip (paquetes recibidos)
+      if (this.mx && !this.write) { for (let i = 0; i < len; i++) ram[mar + i] = this.mem[this.ma(this.addr++)]; }
+      else for (let i = 0; i < len; i++) ram[mar + i] = this.byte(0);
+    }
+    exiRead () {
+      const k = this.rdIdx++;
+      switch (this.addr) {
+        case 0: return (BBA_EXI_ID >>> (24 - 8 * Math.min(k, 3))) & 255;   // identificador del EXI
+        case 1: return this.revid;
+        case 2: return this.intMask;
+        case 3: return this.int;
+        case 4: return k === 0 ? 0xD1 : 0x07;                              // DEVICE_ID
+        case 5: return 0x4E;                                               // ACSTART
+        default: return 0;
+      }
+    }
+    exiWrite (v) {
+      if (this.addr === 3) {                                // INTERRUPT: borrar los avisos escritos a 1
+        this.int &= v ^ 0xFF;
+        if (this.p16(BBA_RRP) !== this.p16(BBA_RWP) && (this.mem[BBA_IMR] & INT_R)) { this.mem[BBA_IR] |= INT_R; this.int |= EXI_TRANSFER; }
+        this.deliver();
+      } else if (this.addr === 2) this.intMask = v;         // INTERRUPT_MASK
+      this.m._exiIrq();
+    }
+    mxWrite (v) {
+      const a = this.ma(this.addr);
+      switch (a) {
+        case BBA_NCRA: {
+          const old = this.mem[BBA_NCRA];
+          if (v & NCRA_RESET) this.net.activate();
+          if (!(old & (NCRA_ST0 | NCRA_ST1)) && (v & NCRA_ST1)) { this.sendFifo(); v &= ~NCRA_ST1; }   // envio al momento
+          this.mem[a] = v; this.addr++;
+          if (!(old & NCRA_SR) && (v & NCRA_SR)) this.deliver();
+          return;
+        }
+        case BBA_WRTXFIFOD: this.fifoPush(v); return;       // FIFO de envio: sin avanzar la direccion
+        case BBA_IR: this.mem[a] &= ~v; this.addr++; this.deliver(); this.m._exiIrq(); return;
+        case BBA_TXFIFOCNT: case BBA_TXFIFOCNT + 1: this.addr++; return;
+        case BBA_RRP: case BBA_RRP + 1: this.mem[a] = v; this.addr++; this.deliver(); return;
+        default: this.mem[a] = v; this.addr++;
+      }
+    }
+    fifoPush (v) {
+      const n = this.p16(BBA_TXFIFOCNT);
+      if (n < BBA_TXFIFO) this.tx[n] = v;
+      this.s16(BBA_TXFIFOCNT, (n + 1) & 0xFFF);
+    }
+    sendFifo () {
+      const n = Math.min(BBA_TXFIFO, this.p16(BBA_TXFIFOCNT));
+      const frame = this.tx.slice(0, n);
+      this.mem[BBA_NCRA] &= ~(NCRA_ST0 | NCRA_ST1);
+      this.s16(BBA_TXFIFOCNT, 0);
+      if (this.mem[BBA_IMR] & INT_T) { this.mem[BBA_IR] |= INT_T; this.int |= EXI_TRANSFER; }
+      this.mem[BBA_LTPS] = 0;
+      this.m._exiIrq();
+      this.net.fromGuest(frame);
+    }
+
+    // ---- recepcion: un paquete al anillo (si cabe) con su descriptor y el aviso
+    receive (frame) { this.rxq.push(frame); this.deliver(); }
+    accepts (f) {
+      if (this.mem[BBA_NCRB] & NCRB_PR) return true;
+      if (!(f[0] & 1)) { for (let i = 0; i < 6; i++) if (f[i] !== this.mem[BBA_PAR + i]) return false; return true; }
+      if (f[0] === 0xFF && f[1] === 0xFF && f[2] === 0xFF && f[3] === 0xFF && f[4] === 0xFF && f[5] === 0xFF) return !!(this.mem[BBA_NCRB] & NCRB_AB);
+      return !!(this.mem[BBA_NCRB] & NCRB_PM);
+    }
+    deliver () {
+      while (this.rxq.length && (this.mem[BBA_NCRA] & NCRA_SR)) {
+        const f = this.rxq[0];
+        if (!this.accepts(f)) { this.rxq.shift(); continue; }
+        const bp = this.p16(BBA_BP) & 0xFFF, top = this.p16(BBA_RHBP) & 0xFFF;
+        if (!bp || top < bp || top > 0x10) return;                        // anillo sin preparar
+        const ring = top - bp + 1, rwp = this.p16(BBA_RWP) & 0xFFF, rrp = this.p16(BBA_RRP) & 0xFFF;
+        const used = ((rwp - rrp) % ring + ring) % ring, need = Math.ceil((f.length + 4) / 256);
+        if (need >= ring - used) return;                    // no cabe: esperar a que el juego lea (RRP)
+        const next = p => (p === top ? bp : p + 1);
+        let page = rwp, off = 4;
+        const base = rwp;
+        for (let i = 0; i < f.length; i++) {
+          this.mem[this.ma((page << 8) + off)] = f[i];
+          if (++off === 256) { off = 0; page = next(page); }
+        }
+        if (off !== 0) page = next(page);                   // la siguiente empieza en pagina nueva
+        const status = f[0] & 1 ? 0x20 : 0, len = f.length + 4, d = this.ma(base << 8);
+        const word = ((status & 0xFF) << 24) | ((len & 0xFFF) << 12) | (page & 0xFFF);
+        this.mem[d] = word & 255; this.mem[d + 1] = (word >>> 8) & 255; this.mem[d + 2] = (word >>> 16) & 255; this.mem[d + 3] = (word >>> 24) & 255;
+        this.s16(BBA_RWP, page);
+        this.mem[BBA_LRPS] = status;
+        this.rxq.shift();
+        if (this.mem[BBA_IMR] & INT_R) { this.mem[BBA_IR] |= INT_R; this.int |= EXI_TRANSFER; }
+      }
+      this.m._exiIrq();
+    }
+    tick () { this.net.tick(); this.deliver(); }
   }
-  const { GcMachine, gcDisc, gcHeader, gcBannerCanvas, GCEMU } = GC_CORE();
+
+  // ---------------------------------------------------------------- red virtual (router, DHCP, DNS y HTTP)
+  const NET_GW = [10, 0, 2, 2], NET_DNS = [10, 0, 2, 3], NET_GUEST = [10, 0, 2, 15];
+  const NET_GW_MAC = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02], NET_MSS = 1460;
+
+  function netCsum (b, off, len, init) {
+    let s = init || 0;
+    for (let i = 0; i + 1 < len; i += 2) s += (b[off + i] << 8) | b[off + i + 1];
+    if (len & 1) s += b[off + len - 1] << 8;
+    while (s > 0xFFFF) s = (s & 0xFFFF) + (s >>> 16);
+    return (~s) & 0xFFFF;
+  }
+  const ipEq = (b, o, ip) => b[o] === ip[0] && b[o + 1] === ip[1] && b[o + 2] === ip[2] && b[o + 3] === ip[3];
+
+  class GcNetRouter {
+    constructor (bba) {
+      this.bba = bba; this.conns = new Map(); this.names = new Map(); this.ips = new Map(); this.nextIp = 1;
+      this.log = [];
+    }
+    activate () {}
+    // hay una descarga en curso (esperando a fetch o mandando la respuesta): el Worker deja ir la consola a toda velocidad
+    // (una conexion que el juego ha dejado sin cerrar no cuenta: solo las que han tenido trafico en los ultimos 300 fotogramas)
+    busy () { const n = this.tickN || 0; for (const c of this.conns.values()) if (c.busy || (c.out && n - (c.seen || 0) < 300)) return true; return false; }
+    say (s) { if (this.log.length < 200) this.log.push(s); if (typeof globalThis !== 'undefined' && globalThis.NGBSN_NETDBG) console.log('[red GC] ' + s); }
+
+    // ---- del juego al router
+    fromGuest (f) {
+      if (f.length < 14) return;
+      const type = (f[12] << 8) | f[13];
+      if (type === 0x0806) return this.arp(f);
+      if (type !== 0x0800 || f.length < 34) return;
+      const ihl = (f[14] & 15) * 4, proto = f[23], ip = 14, l4 = 14 + ihl;
+      const total = (f[16] << 8) | f[17];
+      const end = Math.min(f.length, 14 + total);
+      if (proto === 17) {
+        const sp = (f[l4] << 8) | f[l4 + 1], dp = (f[l4 + 2] << 8) | f[l4 + 3];
+        const data = f.subarray(l4 + 8, end);
+        if (dp === 67) return this.dhcp(f, data);
+        if (dp === 53) return this.dns(f, sp, data);
+        return;
+      }
+      if (proto === 1) return this.icmp(f, ip, l4, end);
+      if (proto === 6) return this.tcpIn(f, ip, l4, end);
+    }
+    arp (f) {
+      if (f.length < 42 || ((f[20] << 8) | f[21]) !== 1) return;   // solo peticiones
+      const tip = [f[38], f[39], f[40], f[41]];
+      if (tip[0] !== 10 || (tip[0] === NET_GUEST[0] && tip[1] === NET_GUEST[1] && tip[2] === NET_GUEST[2] && tip[3] === NET_GUEST[3])) return;
+      const r = new Uint8Array(42);
+      r.set(f.subarray(6, 12), 0); r.set(NET_GW_MAC, 6); r[12] = 0x08; r[13] = 0x06;
+      r.set([0, 1, 8, 0, 6, 4, 0, 2], 14);
+      r.set(NET_GW_MAC, 22); r.set(tip, 28);                 // "esa IP esta en la MAC del router"
+      r.set(f.subarray(22, 28), 32); r.set(f.subarray(28, 32), 38);
+      this.bba.receive(r);
+    }
+    // paquete IPv4 hacia el juego
+    sendIp (proto, src, payload, dstMacBroadcast) {
+      const f = new Uint8Array(14 + 20 + payload.length);
+      if (dstMacBroadcast) f.fill(0xFF, 0, 6); else f.set(this.bba.mac, 0);
+      f.set(NET_GW_MAC, 6); f[12] = 0x08; f[13] = 0x00;
+      const t = 20 + payload.length;
+      f.set([0x45, 0, t >> 8, t & 255, 0, 0, 0x40, 0, 64, proto, 0, 0], 14);
+      f.set(src, 26); if (dstMacBroadcast) f.set([255, 255, 255, 255], 30); else f.set(NET_GUEST, 30);
+      const c = netCsum(f, 14, 20); f[24] = c >> 8; f[25] = c & 255;
+      f.set(payload, 34);
+      this.bba.receive(f);
+      return f;
+    }
+    sendUdp (src, sp, dp, data, bcast) {
+      const u = new Uint8Array(8 + data.length);
+      u[0] = sp >> 8; u[1] = sp & 255; u[2] = dp >> 8; u[3] = dp & 255; u[4] = u.length >> 8; u[5] = u.length & 255;
+      u.set(data, 8);                                        // suma de comprobacion UDP 0: opcional en IPv4
+      this.sendIp(17, src, u, bcast);
+    }
+    dhcp (f, d) {
+      if (d.length < 240 || d[0] !== 1) return;
+      let type = 0;
+      for (let i = 240; i < d.length;) { const o = d[i]; if (o === 255) break; if (o === 0) { i++; continue; } const l = d[i + 1]; if (o === 53) type = d[i + 2]; i += 2 + l; }
+      if (type !== 1 && type !== 3) return;                  // DISCOVER -> OFFER, REQUEST -> ACK
+      const r = new Uint8Array(300);
+      r[0] = 2; r[1] = 1; r[2] = 6; r.set(d.subarray(4, 8), 4); r.set(d.subarray(10, 12), 10);
+      r.set(NET_GUEST, 16); r.set(NET_GW, 20); r.set(d.subarray(28, 44), 28);
+      r.set([99, 130, 83, 99], 236);
+      const opts = [53, 1, type === 1 ? 2 : 5, 54, 4, ...NET_GW, 51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0, 3, 4, ...NET_GW, 6, 4, ...NET_DNS, 255];
+      r.set(opts, 240);
+      this.say('DHCP ' + (type === 1 ? 'oferta' : 'confirmacion') + ' 10.0.2.15');
+      this.sendUdp(NET_GW, 67, 68, r, true);
+    }
+    ipFor (name) {
+      let ip = this.names.get(name);
+      if (!ip) { ip = [10, 0, 3, this.nextIp]; this.nextIp = this.nextIp % 250 + 1; this.names.set(name, ip); this.ips.set(ip.join('.'), name); }
+      return ip;
+    }
+    dns (f, sp, q) {
+      if (q.length < 12) return;
+      let i = 12; const parts = [];
+      while (i < q.length && q[i]) { const l = q[i]; parts.push(String.fromCharCode(...q.subarray(i + 1, i + 1 + l))); i += 1 + l; }
+      const qend = i + 5, qtype = (q[i + 1] << 8) | q[i + 2];
+      const name = parts.join('.').toLowerCase();
+      const ans = qtype === 1 || qtype === 255;
+      const r = new Uint8Array(qend + (ans ? 16 : 0));
+      r.set(q.subarray(0, qend));
+      r[2] = 0x81; r[3] = 0x80; r[6] = 0; r[7] = ans ? 1 : 0; r[8] = r[9] = r[10] = r[11] = 0;
+      if (ans) {
+        const ip = this.ipFor(name);
+        r.set([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...ip], qend);
+        this.say('DNS ' + name + ' -> ' + ip.join('.'));
+      }
+      this.sendUdp(NET_DNS, 53, sp, r, false);
+    }
+    icmp (f, ip, l4, end) {
+      if (f[l4] !== 8) return;                               // eco (ping): contestar
+      const p = f.slice(l4, end); p[0] = 0; p[2] = p[3] = 0;
+      const c = netCsum(p, 0, p.length); p[2] = c >> 8; p[3] = c & 255;
+      this.sendIp(1, [f[ip + 16], f[ip + 17], f[ip + 18], f[ip + 19]], p, false);
+    }
+
+    // ---- TCP (solo puerto 80): el router hace de servidor y baja cada peticion HTTP con fetch()
+    tcpSend (c, flags, data) {
+      const d = data || new Uint8Array(0), syn = flags & 2;
+      const h = syn ? 24 : 20, t = new Uint8Array(h + d.length);
+      t[0] = c.dp >> 8; t[1] = c.dp & 255; t[2] = c.sp >> 8; t[3] = c.sp & 255;
+      const seq = c.sndNxt >>> 0, ack = c.rcvNxt >>> 0;
+      t[4] = seq >>> 24; t[5] = (seq >>> 16) & 255; t[6] = (seq >>> 8) & 255; t[7] = seq & 255;
+      t[8] = ack >>> 24; t[9] = (ack >>> 16) & 255; t[10] = (ack >>> 8) & 255; t[11] = ack & 255;
+      t[12] = (h / 4) << 4; t[13] = flags; t[14] = 0xFF; t[15] = 0xFF;
+      if (syn) t.set([2, 4, NET_MSS >> 8, NET_MSS & 255], 20);
+      t.set(d, h);
+      const ph = new Uint8Array(12 + t.length);              // seudocabecera para la suma
+      ph.set(c.dip, 0); ph.set(NET_GUEST, 4); ph[9] = 6; ph[10] = t.length >> 8; ph[11] = t.length & 255; ph.set(t, 12);
+      const s = netCsum(ph, 0, ph.length); t[16] = s >> 8; t[17] = s & 255;
+      this.sendIp(6, c.dip, t, false);
+      c.sndNxt = (c.sndNxt + d.length + (syn ? 1 : 0) + (flags & 1 ? 1 : 0)) >>> 0;
+      if (c.maxNxt === undefined || ((c.sndNxt - c.maxNxt) | 0) > 0) c.maxNxt = c.sndNxt;   // lo mas alto enviado
+    }
+    tcpIn (f, ip, l4, end) {
+      const sp = (f[l4] << 8) | f[l4 + 1], dp = (f[l4 + 2] << 8) | f[l4 + 3];
+      const seq = ((f[l4 + 4] << 24) | (f[l4 + 5] << 16) | (f[l4 + 6] << 8) | f[l4 + 7]) >>> 0;
+      const ack = ((f[l4 + 8] << 24) | (f[l4 + 9] << 16) | (f[l4 + 10] << 8) | f[l4 + 11]) >>> 0;
+      const off = (f[l4 + 12] >> 4) * 4, flags = f[l4 + 13], wnd = (f[l4 + 14] << 8) | f[l4 + 15];
+      const data = f.subarray(l4 + off, end);
+      const dip = [f[ip + 16], f[ip + 17], f[ip + 18], f[ip + 19]], key = sp + ':' + dip.join('.') + ':' + dp;
+      let c = this.conns.get(key);
+      if (c) c.seen = this.tickN || 0;
+      if (flags & 4) { this.conns.delete(key); return; }    // RST
+      if (flags & 2) {                                       // SYN: conexion nueva
+        const tmp = { sp, dp, dip, rcvNxt: (seq + 1) >>> 0, sndNxt: (Math.random() * 0x7FFFFFFF) >>> 0 };
+        if (dp !== 80) { tmp.sndNxt = 0; this.tcpSend(tmp, 0x14); this.say('TCP rechazado al puerto ' + dp); return; }
+        c = Object.assign(tmp, { key, una: 0, wnd, req: new Uint8Array(0), out: null, outPos: 0, fin: false, finSent: false, busy: false, stall: 0, host: this.ips.get(dip.join('.')) || dip.join('.') });
+        this.tcpSend(c, 0x12); c.una = c.sndNxt;
+        this.conns.set(key, c);
+        return;
+      }
+      if (!c) { const tmp = { sp, dp, dip, rcvNxt: (seq + data.length) >>> 0, sndNxt: ack }; this.tcpSend(tmp, 0x14); return; }
+      if (flags & 0x10) {                                    // ACK: lo que el juego ya tiene
+        if (((ack - c.una) | 0) > 0 && ((c.maxNxt - ack) | 0) >= 0) { c.una = ack; c.stall = 0; }
+        c.wnd = wnd;
+      }
+      if (data.length && seq === c.rcvNxt) {
+        const n = new Uint8Array(c.req.length + data.length); n.set(c.req); n.set(data, c.req.length); c.req = n;
+        c.rcvNxt = (c.rcvNxt + data.length) >>> 0;
+        this.tcpSend(c, 0x10);
+        this.httpRequest(c);
+      } else if (data.length) this.tcpSend(c, 0x10);          // fuera de orden: repetir el ACK
+      if ((flags & 1) && seq + data.length === c.rcvNxt) { c.rcvNxt = (c.rcvNxt + 1) >>> 0; c.fin = true; this.tcpSend(c, 0x10); }
+      this.pump(c);
+    }
+    httpRequest (c) {
+      if (c.busy || c.out) return;
+      const s = new TextDecoder('latin1').decode(c.req), e = s.indexOf('\r\n\r\n');
+      if (e < 0) return;
+      const head = s.slice(0, e), lines = head.split('\r\n'), [method, path] = lines[0].split(' ');
+      let host = c.host, close = false, bodyLen = 0;
+      for (const l of lines.slice(1)) {
+        const k = l.slice(0, l.indexOf(':')).trim().toLowerCase(), v = l.slice(l.indexOf(':') + 1).trim();
+        if (k === 'host') host = v; else if (k === 'connection' && /close/i.test(v)) close = true; else if (k === 'content-length') bodyLen = parseInt(v, 10) || 0;
+      }
+      if (c.req.length < e + 4 + bodyLen) return;            // falta el cuerpo
+      const body = c.req.slice(e + 4, e + 4 + bodyLen);
+      c.req = c.req.slice(e + 4 + bodyLen);
+      c.close = close; c.busy = true;
+      const url = /^https?:\/\//i.test(path) ? path : 'http://' + host + path;
+      this.say('HTTP ' + method + ' ' + url);
+      this.fetchUrl(method, url, method === 'POST' || method === 'PUT' ? body : null).then(r => {
+        const reason = r.status === 200 ? 'OK' : r.status === 404 ? 'Not Found' : 'Error';
+        const hdr = 'HTTP/1.1 ' + r.status + ' ' + reason + '\r\nContent-Length: ' + r.body.length + '\r\nContent-Type: ' + (r.type || 'application/octet-stream') +
+          '\r\nConnection: ' + (c.close ? 'close' : 'keep-alive') + '\r\n\r\n';
+        const h = new TextEncoder().encode(hdr), out = new Uint8Array(h.length + r.body.length);
+        out.set(h); out.set(r.body, h.length);
+        c.out = out; c.outPos = 0; c.outSeq0 = c.sndNxt; c.busy = false; c.seen = this.tickN || 0;
+        this.say('HTTP ' + r.status + ' ' + url + ' (' + r.body.length + ' bytes)');
+        this.pump(c);
+      });
+    }
+    async fetchUrl (method, url, body) {
+      if (typeof fetch !== 'function') return { status: 502, body: new Uint8Array(0) };
+      const g = typeof GCEMU !== 'undefined' ? GCEMU : {}, proxy = g.netProxy || (typeof globalThis !== 'undefined' && globalThis.NGBSN_NET_PROXY);
+      const tries = [], https = url.replace(/^http:/i, 'https:');
+      // copias identicas en servidores que si dejan descargar desde una pagina (CORS): el default.zip de ClassiCube esta
+      // igual en su GitHub (misc/cc_textures.zip)
+      if (/^https?:\/\/static\.classicube\.net\/default\.zip$/i.test(url)) tries.push('https://raw.githubusercontent.com/ClassiCube/ClassiCube/master/misc/cc_textures.zip');
+      tries.push(https, https);                              // dos veces: algun servidor tarda en contestar la primera
+      if (https !== url) tries.push(url);
+      // intermediario: el que se haya puesto o, si no, el de este PC (proxy_red.py, solo 127.0.0.1)
+      tries.push((proxy || 'http://127.0.0.1:8770/?url=') + encodeURIComponent(https));
+      let last = null;
+      for (const u of tries) {
+        try {
+          // como mucho 60 s por intento (algun servidor tarda ~20 s en dar un archivo de 2 MB): si se cuelga, la siguiente forma
+          const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const to = ac ? setTimeout(() => ac.abort(), 60000) : 0;
+          let res, buf;
+          try {
+            res = await fetch(u, { method, body: body || undefined, redirect: 'follow', cache: 'no-store', signal: ac ? ac.signal : undefined });
+            buf = new Uint8Array(await res.arrayBuffer());
+          } finally { if (to) clearTimeout(to); }
+          const r = { status: res.status, body: buf, type: res.headers.get('content-type') };
+          if (res.status < 400) return r;
+          // un error (p. ej. 400 "no admite http") no corta: se prueba la siguiente forma; si ninguna va, se devuelve
+          // el primer error de verdad del servidor (mejor que el "sin conexion" del intermediario si no esta abierto)
+          if (!last || last.err) last = r;
+        } catch (e) { if (!last) last = { status: 502, body: new Uint8Array(0), err: e.message }; }
+      }
+      this.say('sin acceso a ' + url + (last && last.err ? ' (' + last.err + ')' : ''));
+      return last || { status: 502, body: new Uint8Array(0) };
+    }
+    // mandar lo que quepa de la respuesta (ventana del juego, pocos paquetes a la vez: el anillo del BBA es pequeño)
+    pump (c) {
+      if (c.out) {
+        // cuanto ha recibido ya el juego (desde el principio de esta respuesta)
+        const acked = (c.una - c.outSeq0) | 0;
+        if (acked >= c.out.length) {
+          c.out = null; c.outPos = 0;
+          if (c.close) { if (!c.finSent) { this.tcpSend(c, 0x11); c.finSent = true; } }
+          else if (c.req.length) this.httpRequest(c);
+        } else {
+          if (c.outPos > acked + 64 * 1024) c.outPos = Math.max(acked, 0);
+          const inFlight = c.outPos - acked, win = Math.min(c.wnd || 4096, 4 * NET_MSS);
+          let room = win - inFlight;
+          while (room > 0 && c.outPos < c.out.length && this.bba.rxq.length < 4) {
+            const n = Math.min(NET_MSS, room, c.out.length - c.outPos);
+            c.sndNxt = (c.outSeq0 + c.outPos) >>> 0;
+            this.tcpSend(c, 0x18, c.out.subarray(c.outPos, c.outPos + n));
+            c.outPos += n; room -= n;
+          }
+        }
+      }
+      if (c.fin && !c.out && !c.busy && !c.finSent) { this.tcpSend(c, 0x11); c.finSent = true; }
+      if (c.finSent && c.fin && ((c.sndNxt - c.una) | 0) <= 0) this.conns.delete(c.key);
+    }
+    // una vez por fotograma: seguir mandando y repetir lo que no ha llegado
+    tick () {
+      this.tickN = (this.tickN || 0) + 1;
+      for (const c of this.conns.values()) {
+        if (c.out && ((c.outSeq0 + c.outPos - c.una) | 0) > 0 && ++c.stall > 20) { c.stall = 0; c.outPos = Math.max(0, (c.una - c.outSeq0) | 0); }
+        this.pump(c);
+      }
+    }
+  }
+
+
+  // ================================================================== GameCube: tarjeta SD en la ranura B (adaptador tipo SD Gecko)
+  // Un adaptador SD en la ranura de tarjeta de memoria B (EXI canal 1, chip 0) habla con la tarjeta en modo SPI: ordenes
+  // de 6 bytes (0x40 | orden, argumento, CRC), respuestas R1/R3/R7 y bloques de 512 bytes con testigo 0xFE (0xFC al
+  // escribir varios) y CRC16. Es lo que usa libogc (sdgecko_io.c, dispositivo "cardb" de libfat): ClassiCube guarda ahi
+  // sus recursos, ajustes y mapas. Si no hay SD, avisa de que no se guardara nada.
+  //
+  // La tarjeta es SDHC de 256 MB con una particion FAT32 creada al vuelo. Solo se guardan los sectores escritos
+  // (mapa sector -> 512 bytes): una SD vacia ocupa unos pocos KB y crece con lo que el programa guarda. save()/load()
+  // la pasan a bytes para el NGBSN Memory System (clave 'gc-sd-B').
+
+  const SD_SECTORS = 256 * 2048;                            // 256 MB
+  const SD_PART = 2048, SD_SPC = 4, SD_RSVD = 32;           // particion desde el sector 2048, cumulos de 2 KB
+
+  function sdCrc16 (b, off, len) {                          // CRC16-CCITT (polinomio 0x1021, inicial 0), como libogc
+    let c = 0;
+    for (let i = 0; i < len; i++) {
+      c ^= b[off + i] << 8;
+      for (let k = 0; k < 8; k++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF;
+    }
+    return c;
+  }
+
+  class GcSdCard {
+    constructor () {
+      this.sec = new Map();                                 // sectores escritos (los demas valen 0)
+      this.dirty = 0;
+      this.format();
+      this.reset();
+    }
+    reset () {
+      this.out = []; this.cmd = []; this.app = false; this.idle = true;
+      this.rd = null;                                       // lectura de varios bloques (CMD18): siguiente sector
+      this.wr = null;                                       // escritura: { sector, multi, buf, n, token }
+      this.blockLen = 512;
+    }
+    // ---- sectores
+    get (n) { return this.sec.get(n) || null; }
+    readSector (n) { const s = this.sec.get(n); return s ? s : new Uint8Array(512); }
+    writeSector (n, data) {
+      let zero = true; for (let i = 0; i < 512; i++) if (data[i]) { zero = false; break; }
+      if (zero) this.sec.delete(n); else this.sec.set(n, Uint8Array.from(data.subarray(0, 512)));
+      this.dirty++;
+    }
+    // FAT32 nueva: MBR con una particion, sector de arranque, FSInfo, copia y las dos FAT
+    format () {
+      this.sec.clear();
+      const P = SD_SECTORS - SD_PART;
+      const fatSz = Math.ceil((P - SD_RSVD) / ((256 * SD_SPC + 2) / 2));
+      const mbr = new Uint8Array(512), dv = new DataView(mbr.buffer);
+      mbr[446] = 0x00; mbr.set([0xFE, 0xFF, 0xFF], 447); mbr[450] = 0x0C; mbr.set([0xFE, 0xFF, 0xFF], 451);
+      dv.setUint32(454, SD_PART, true); dv.setUint32(458, P, true);
+      dv.setUint32(440, 0x4E474253, true);                  // firma del disco
+      mbr[510] = 0x55; mbr[511] = 0xAA;
+      this.writeSector(0, mbr);
+      const bs = new Uint8Array(512), b = new DataView(bs.buffer);
+      bs.set([0xEB, 0x58, 0x90], 0); bs.set(Array.from('MSDOS5.0', c => c.charCodeAt(0)), 3);
+      b.setUint16(11, 512, true); bs[13] = SD_SPC; b.setUint16(14, SD_RSVD, true); bs[16] = 2;
+      bs[21] = 0xF8; b.setUint16(24, 63, true); b.setUint16(26, 255, true); b.setUint32(28, SD_PART, true); b.setUint32(32, P, true);
+      b.setUint32(36, fatSz, true); b.setUint32(44, 2, true); b.setUint16(48, 1, true); b.setUint16(50, 6, true);
+      bs[64] = 0x80; bs[66] = 0x29; b.setUint32(67, 0x20261205, true);
+      bs.set(Array.from('NGBSN SD   FAT32   ', c => c.charCodeAt(0)), 71);
+      bs[510] = 0x55; bs[511] = 0xAA;
+      this.writeSector(SD_PART, bs); this.writeSector(SD_PART + 6, bs);
+      const fi = new Uint8Array(512), f = new DataView(fi.buffer);
+      f.setUint32(0, 0x41615252, true); f.setUint32(484, 0x61417272, true);
+      const clusters = Math.floor((P - SD_RSVD - 2 * fatSz) / SD_SPC);
+      f.setUint32(488, clusters - 1, true); f.setUint32(492, 3, true); fi[510] = 0x55; fi[511] = 0xAA;
+      this.writeSector(SD_PART + 1, fi); this.writeSector(SD_PART + 7, fi);
+      const fat = new Uint8Array(512), fd = new DataView(fat.buffer);
+      fd.setUint32(0, 0x0FFFFFF8, true); fd.setUint32(4, 0x0FFFFFFF, true); fd.setUint32(8, 0x0FFFFFFF, true);   // cumulo 2 = raiz
+      this.writeSector(SD_PART + SD_RSVD, fat); this.writeSector(SD_PART + SD_RSVD + fatSz, fat);
+      this.dirty = 0;
+    }
+    // ---- guardar / cargar (Memory System): 'NGSD', numero de sectores y luego (numero de sector, 512 bytes)
+    save () {
+      const n = this.sec.size, out = new Uint8Array(8 + n * 516), dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x4E475344); dv.setUint32(4, n);
+      let p = 8;
+      for (const [k, s] of this.sec) { dv.setUint32(p, k); out.set(s, p + 4); p += 516; }
+      return out;
+    }
+    load (bytes) {
+      if (!bytes || bytes.length < 8) return false;
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (dv.getUint32(0) !== 0x4E475344) return false;
+      const n = dv.getUint32(4); if (8 + n * 516 > bytes.length) return false;
+      this.sec.clear();
+      for (let i = 0, p = 8; i < n; i++, p += 516) this.sec.set(dv.getUint32(p), bytes.slice(p + 4, p + 516));
+      this.dirty = 0; this.reset();
+      return true;
+    }
+
+    // ---- FAT32 desde fuera (para preparar archivos antes de arrancar): ruta tipo '/ClassiCube/options.txt'
+    fat () {
+      const bs = this.readSector(SD_PART), d = new DataView(bs.buffer, bs.byteOffset, 512);
+      const spc = bs[13], rsvd = d.getUint16(14, true), nf = bs[16], fsz = d.getUint32(36, true), root = d.getUint32(44, true);
+      const fat0 = SD_PART + rsvd, data0 = fat0 + nf * fsz;
+      return { spc, fat0, fsz, nf, root, data0, cs: spc * 512 };
+    }
+    fatGet (F, c) { const s = this.readSector(F.fat0 + (c >> 7)); return new DataView(s.buffer, s.byteOffset, 512).getUint32((c & 127) * 4, true) & 0x0FFFFFFF; }
+    fatSet (F, c, v) {
+      for (let k = 0; k < F.nf; k++) {
+        const n = F.fat0 + k * F.fsz + (c >> 7), s = Uint8Array.from(this.readSector(n));
+        new DataView(s.buffer).setUint32((c & 127) * 4, v, true); this.writeSector(n, s);
+      }
+    }
+    chain (F, c) { const out = []; while (c >= 2 && c < 0x0FFFFFF8 && out.length < 65536) { out.push(c); c = this.fatGet(F, c); } return out; }
+    readChain (F, c, size) {
+      const cl = this.chain(F, c), out = new Uint8Array(cl.length * F.cs);
+      cl.forEach((x, i) => { for (let k = 0; k < F.spc; k++) out.set(this.readSector(F.data0 + (x - 2) * F.spc + k), i * F.cs + k * 512); });
+      return size === undefined ? out : out.subarray(0, size);
+    }
+    // entradas de un directorio: nombre (largo si lo hay, si no el corto), cumulo, tamaño, si es directorio y donde esta
+    dir (F, c) {
+      const raw = this.readChain(F, c), out = []; let lfn = [];
+      for (let o = 0; o + 32 <= raw.length; o += 32) {
+        const e = raw.subarray(o, o + 32);
+        if (e[0] === 0) break;
+        if (e[0] === 0xE5) { lfn = []; continue; }
+        if (e[11] === 0x0F) { const part = []; for (const p of [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]) { const ch = e[p] | (e[p + 1] << 8); if (ch === 0 || ch === 0xFFFF) break; part.push(ch); } lfn.unshift(String.fromCharCode(...part)); continue; }
+        const short = String.fromCharCode(...e.subarray(0, 8)).trimEnd() + (e[8] !== 0x20 ? '.' + String.fromCharCode(...e.subarray(8, 11)).trimEnd() : '');
+        const dv = new DataView(e.buffer, e.byteOffset, 32);
+        out.push({ name: lfn.length ? lfn.join('') : short, short, cluster: (dv.getUint16(20, true) << 16) | dv.getUint16(26, true), size: dv.getUint32(28, true), isDir: !!(e[11] & 0x10), dirCluster: c, off: o });
+        lfn = [];
+      }
+      return out;
+    }
+    find (path) {
+      const F = this.fat(); let c = F.root, ent = null;
+      for (const part of path.split('/').filter(Boolean)) {
+        ent = this.dir(F, c).find(e => e.name.toLowerCase() === part.toLowerCase() || e.short.toLowerCase() === part.toLowerCase());
+        if (!ent) return null;
+        c = ent.cluster;
+      }
+      return ent;
+    }
+    readFile (path) { const e = this.find(path); if (!e || e.isDir) return null; return this.readChain(this.fat(), e.cluster, e.size).slice(); }
+    // reescribir un archivo que ya existe (mismos cumulos y los que hagan falta de mas)
+    writeFile (path, data) {
+      const e = this.find(path); if (!e || e.isDir) return false;
+      const F = this.fat();
+      let cl = this.chain(F, e.cluster);
+      const need = Math.max(1, Math.ceil(data.length / F.cs));
+      let free = 3;
+      while (cl.length < need) {                            // buscar cumulos libres y encadenarlos
+        while (this.fatGet(F, free) !== 0) free++;
+        this.fatSet(F, cl[cl.length - 1], free); this.fatSet(F, free, 0x0FFFFFFF); cl.push(free);
+      }
+      cl.forEach((x, i) => { for (let k = 0; k < F.spc; k++) { const s = new Uint8Array(512); s.set(data.subarray(i * F.cs + k * 512, Math.min(data.length, i * F.cs + (k + 1) * 512))); this.writeSector(F.data0 + (x - 2) * F.spc + k, s); } });
+      const dc = this.chain(F, e.dirCluster), sec = Math.floor(e.off / 512), ci = Math.floor(sec / F.spc);   // tamaño en la entrada
+      const n = F.data0 + (dc[ci] - 2) * F.spc + (sec % F.spc), s = Uint8Array.from(this.readSector(n));
+      new DataView(s.buffer).setUint32((e.off % 512) + 28, data.length, true); this.writeSector(n, s);
+      return true;
+    }
+
+    // crear carpetas y archivos (nombres cortos 8.3; FAT no distingue mayusculas: 'options.txt' = OPTIONS.TXT)
+    allocCluster (F) {
+      let c = 3; while (this.fatGet(F, c) !== 0) c++;
+      this.fatSet(F, c, 0x0FFFFFFF);
+      for (let k = 0; k < F.spc; k++) this.writeSector(F.data0 + (c - 2) * F.spc + k, new Uint8Array(512));
+      return c;
+    }
+    name83 (name) {
+      const up = name.toUpperCase(), dot = up.lastIndexOf('.');
+      const base = (dot > 0 ? up.slice(0, dot) : up).replace(/[^A-Z0-9_~!#$%&'()@^`{}-]/g, '_').slice(0, 8);
+      const ext = (dot > 0 ? up.slice(dot + 1) : '').replace(/[^A-Z0-9_~!#$%&'()@^`{}-]/g, '_').slice(0, 3);
+      const b = new Uint8Array(11).fill(0x20);
+      for (let i = 0; i < base.length; i++) b[i] = base.charCodeAt(i);
+      for (let i = 0; i < ext.length; i++) b[8 + i] = ext.charCodeAt(i);
+      return b;
+    }
+    // entradas de un nombre: si no cabe en 8.3 (o no esta en mayusculas), entradas de nombre largo (LFN) y un nombre corto
+    // con ~1, como Windows; ClassiCube busca 'ClassiCube' por su nombre largo
+    entriesFor (name, attr, cluster, size) {
+      const sfn = this.name83(name), short = String.fromCharCode(...sfn.subarray(0, 8)).trimEnd() + (sfn[8] !== 0x20 ? '.' + String.fromCharCode(...sfn.subarray(8, 11)).trimEnd() : '');
+      const fits = short === name;
+      if (!fits && name !== '.' && name !== '..') {
+        const base = String.fromCharCode(...sfn.subarray(0, 8)).trimEnd().slice(0, 6) + '~1';
+        for (let i = 0; i < 8; i++) sfn[i] = i < base.length ? base.charCodeAt(i) : 0x20;
+      }
+      const e = new Uint8Array(32); e.set(sfn); e[11] = attr;
+      const dv = new DataView(e.buffer); dv.setUint16(20, cluster >>> 16, true); dv.setUint16(26, cluster & 0xFFFF, true); dv.setUint32(28, size, true);
+      if (fits) return [e];
+      let sum = 0; for (let i = 0; i < 11; i++) sum = (((sum & 1) << 7) + (sum >> 1) + sfn[i]) & 255;
+      const chars = Array.from(name, c => c.charCodeAt(0)), n = Math.ceil((chars.length + 1) / 13), out = [];
+      for (let k = n; k >= 1; k--) {
+        const l = new Uint8Array(32); l[0] = k | (k === n ? 0x40 : 0); l[11] = 0x0F; l[13] = sum;
+        [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].forEach((p, j) => {
+          const i = (k - 1) * 13 + j, ch = i < chars.length ? chars[i] : i === chars.length ? 0 : 0xFFFF;
+          l[p] = ch & 255; l[p + 1] = (ch >> 8) & 255;
+        });
+        out.push(l);
+      }
+      out.push(e);
+      return out;
+    }
+    addEntry (F, dirCluster, name, attr, cluster, size) {
+      const ents = this.entriesFor(name, attr, cluster, size);
+      for (;;) {
+        const cl = this.chain(F, dirCluster), slots = [];
+        for (const x of cl) for (let k = 0; k < F.spc; k++) { const n = F.data0 + (x - 2) * F.spc + k; for (let o = 0; o < 512; o += 32) slots.push([n, o]); }
+        let run = 0, at = -1;
+        for (let i = 0; i < slots.length; i++) {
+          const [n, o] = slots[i], b = this.readSector(n)[o];
+          if (b === 0 || b === 0xE5) { if (++run === ents.length) { at = i - run + 1; break; } } else run = 0;
+        }
+        if (at >= 0) {
+          ents.forEach((e, j) => { const [n, o] = slots[at + j], s = Uint8Array.from(this.readSector(n)); s.set(e, o); this.writeSector(n, s); });
+          return;
+        }
+        this.fatSet(F, cl[cl.length - 1], this.allocCluster(F));   // directorio lleno: un cumulo mas
+      }
+    }
+    mkdirs (path) {
+      const F = this.fat(); let c = F.root, cur = '';
+      for (const part of path.split('/').filter(Boolean)) {
+        cur += '/' + part;
+        let e = this.find(cur);
+        if (!e) {
+          const nc = this.allocCluster(F), dot = new Uint8Array(512), dv = new DataView(dot.buffer);
+          dot.fill(0x20, 0, 11); dot[0] = 0x2E; dot[11] = 0x10; dv.setUint16(20, nc >>> 16, true); dv.setUint16(26, nc & 0xFFFF, true);
+          dot.fill(0x20, 32, 43); dot[32] = dot[33] = 0x2E; dot[43] = 0x10; const pc = c === F.root ? 0 : c; dv.setUint16(52, pc >>> 16, true); dv.setUint16(58, pc & 0xFFFF, true);
+          this.writeSector(F.data0 + (nc - 2) * F.spc, dot);
+          this.addEntry(F, c, part, 0x10, nc, 0);
+          e = this.find(cur);
+        }
+        c = e.cluster;
+      }
+      return c;
+    }
+    createFile (path, data) {
+      if (this.find(path)) return this.writeFile(path, data);
+      const parts = path.split('/').filter(Boolean), name = parts.pop();
+      const dc = this.mkdirs(parts.join('/')), F = this.fat();
+      this.addEntry(F, dc, name, 0x20, this.allocCluster(F), 0);
+      return this.writeFile(path, data);
+    }
+
+    // poner una linea 'clave=valor' en un archivo de texto si la clave no esta (crea el archivo y las carpetas)
+    ensureOption (path, key, value) {
+      const cur = this.readFile(path), txt = cur ? new TextDecoder('latin1').decode(cur) : '';
+      const NL = String.fromCharCode(10);
+      if (txt.split(NL).some(l => l.split('=')[0].trim().toLowerCase() === key.toLowerCase())) return false;
+      const out = txt + (txt && !txt.endsWith(NL) ? NL : '') + key + '=' + value + NL;
+      return this.createFile(path, new TextEncoder().encode(out));
+    }
+
+    // ---- EXI: la tarjeta solo contesta a lo que se lee; mientras no hay respuesta saca 0xFF
+    select () {}
+    deselect () { return false; }
+    byte (v, rw) {
+      if (rw === 0) return this.readByte();                  // lectura: el bus manda 0 (o 0xFF): solo sale lo que toque
+      this.writeByte(v & 255);
+      return 0xFF;
+    }
+    dmaRead (ram, mar, len) { for (let i = 0; i < len; i++) ram[mar + i] = this.readByte(); }
+    dmaWrite (ram, mar, len) { for (let i = 0; i < len; i++) this.writeByte(ram[mar + i]); }
+    readByte () {
+      if (!this.out.length && this.rd !== null) this.queueBlock(this.readSector(this.rd++), 512);   // CMD18: siguiente bloque
+      return this.out.length ? this.out.shift() : 0xFF;
+    }
+    queueBlock (data, len) {
+      this.out.push(0xFF, 0xFE);
+      for (let i = 0; i < len; i++) this.out.push(data[i]);
+      const c = sdCrc16(data, 0, len); this.out.push(c >> 8, c & 255);
+    }
+    writeByte (v) {
+      const w = this.wr;
+      if (w && w.buf) {                                     // bytes de un bloque que se esta escribiendo
+        if (w.n < 512) w.buf[w.n] = v;
+        if (++w.n === 514) {                                // 512 datos + 2 de CRC
+          this.writeSector(w.sector++, w.buf);
+          w.buf = null;
+          this.out.push(0xE5, 0x00, 0xFF);                  // respuesta de datos "aceptado" (xxx00101), ocupada y lista
+          if (!w.multi) this.wr = null;
+        }
+        return;
+      }
+      if (w && v === (w.multi ? 0xFC : 0xFE)) { w.buf = new Uint8Array(512); w.n = 0; return; }   // testigo de bloque
+      if (w && w.multi && v === 0xFD) { this.wr = null; this.out.push(0xFF, 0x00, 0xFF); return; }   // fin de escritura multiple
+      if (!this.cmd.length) { if ((v & 0xC0) !== 0x40) return; }   // esperando el principio de una orden
+      this.cmd.push(v);
+      if (this.cmd.length === 6) { const c = this.cmd; this.cmd = []; this.command(c[0] & 0x3F, ((c[1] << 24) | (c[2] << 16) | (c[3] << 8) | c[4]) >>> 0); }
+    }
+    r1 (v) { this.out.push(0xFF, v); }
+    command (cmd, arg) {
+      const app = this.app; this.app = false;
+      const st = this.idle ? 0x01 : 0x00;
+      if (cmd === 12) { this.rd = null; this.out = [0xFF, 0x00, 0x00, 0xFF]; return; }   // parar la lectura: R1 y ocupada un momento
+      this.out = [];
+      if (app) {
+        switch (cmd) {
+          case 41: this.idle = false; return this.r1(0x00);                        // ACMD41: tarjeta lista
+          case 13: { this.r1(0x00); this.out.push(0x00); const z = new Uint8Array(64); return this.queueBlock(z, 64); }   // SD_STATUS (R2)
+          case 23: return this.r1(0x00);                                           // bloques a borrar antes de escribir
+          case 51: { this.r1(0x00); const scr = new Uint8Array([0x02, 0x35, 0x80, 0x00, 0, 0, 0, 0]); return this.queueBlock(scr, 8); }
+          default: return this.r1(st | 0x04);
+        }
+      }
+      switch (cmd) {
+        case 0: this.idle = true; this.rd = null; this.wr = null; return this.r1(0x01);   // GO_IDLE
+        case 1: this.idle = false; return this.r1(0x00);
+        case 8: this.out.push(0xFF, st, 0x00, 0x00, 0x01, arg & 0xFF); return;             // SEND_IF_COND: 2,7-3,6 V
+        case 9: {                                                                        // CSD v2 (SDHC)
+          const cs = SD_SECTORS / 1024 - 1;
+          const csd = new Uint8Array([0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00, (cs >> 16) & 0x3F, (cs >> 8) & 255, cs & 255, 0x7F, 0x80, 0x0A, 0x40, 0x00, 0x01]);
+          this.r1(st); return this.queueBlock(csd, 16);
+        }
+        case 10: { const cid = new Uint8Array([0x03, 0x4E, 0x47, 0x4E, 0x47, 0x42, 0x53, 0x4E, 0x10, 0x00, 0x00, 0x00, 0x01, 0x01, 0x9C, 0x01]); this.r1(st); return this.queueBlock(cid, 16); }
+        case 13: this.out.push(0xFF, 0x00, 0x00); return;                                // SEND_STATUS (R2)
+        case 16: this.blockLen = arg || 512; return this.r1(st);                         // SET_BLOCKLEN
+        case 17: this.r1(0x00); return this.queueBlock(this.readSector(arg), 512);       // READ_SINGLE (direccion = sector)
+        case 18: this.r1(0x00); this.rd = arg; return;                                  // READ_MULTIPLE
+        case 24: this.r1(0x00); this.wr = { sector: arg, multi: false, buf: null, n: 0 }; return;
+        case 25: this.r1(0x00); this.wr = { sector: arg, multi: true, buf: null, n: 0 }; return;
+        case 55: this.app = true; return this.r1(st);                                    // APP_CMD
+        case 58: this.out.push(0xFF, st, 0xC0, 0xFF, 0x80, 0x00); return;                // OCR: lista y SDHC (CCS)
+        case 59: return this.r1(st);                                                     // CRC_ON_OFF
+        default: return this.r1(st | 0x04);                                              // orden no valida
+      }
+    }
+  }
+
+  // ClassiCube (homebrew con libogc) sin depender de nada: si en la SD faltan sus propios paquetes (texturas y sonidos de
+  // ClassiCube), se bajan de su GitHub, que si deja descargar desde una pagina, y se dejan donde el los busca. Con ellos
+  // el juego funciona completo; al arrancar avisa de que faltan recursos de Minecraft (de Mojang, cuyos servidores no
+  // dejan descargar desde el navegador): se contesta "No". Devuelve true si es ClassiCube
+  const GC_CC_PACKS = [
+    ['/ClassiCube/texpacks/classicube.zip', 'https://raw.githubusercontent.com/ClassiCube/ClassiCube/master/misc/cc_textures.zip'],
+    ['/ClassiCube/audio/classicube.zip', 'https://raw.githubusercontent.com/ClassiCube/ClassiCube/master/misc/cc_audio.zip']
+  ];
+  async function gcSdPrepareHomebrew (sd, dol) {
+    if (!sd || !dol || typeof TextDecoder === 'undefined') return false;
+    let isCC = false;
+    try { isCC = new TextDecoder('latin1').decode(dol).indexOf('Starting ClassiCube') >= 0; } catch (e) { return false; }
+    if (!isCC || typeof fetch !== 'function') return isCC;
+    for (const [path, url] of GC_CC_PACKS) {
+      try {
+        if (sd.find(path)) continue;
+        const r = await fetch(url, { cache: 'no-store' });
+        if (!r.ok) continue;
+        sd.createFile(path, new Uint8Array(await r.arrayBuffer()));
+      } catch (e) { /* sin conexion: el juego seguira funcionando con lo que haya */ }
+    }
+    return true;
+  }
+
+    return { GcMachine, gcDisc, gcHeader, gcBannerCanvas, GCEMU, gcSdPrepareHomebrew };
+  }
+  const { GcMachine, gcDisc, gcHeader, gcBannerCanvas, GCEMU, gcSdPrepareHomebrew } = GC_CORE();
   // Switch (en desarrollo): procesador AArch64, sistema Horizon y servicios (fase 4)
   function NX_CORE () {
   // ===== Switch: procesador ARM Cortex-A57 (AArch64), interprete de enteros (fase 1) =====
@@ -28087,10 +28887,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // gcWorkerMain no se ejecuta aqui: su codigo (toString) se copia al Worker junto con el de GC_CORE.
 
   function gcWorkerMain (CORE) {
-    const { GcMachine } = CORE;
+    const { GcMachine, gcSdPrepareHomebrew } = CORE;
     let m = null, gl = null, port = null, sound = true, rate = 48000, running = false, paused = false, next = 0;
     let lastIn = 0, noPause = false, slice = 0, shown = -1, fbW = 0, fbH = 0, inflight = 0, fpsT = 0, fpsF = 0, fps = 0;
     let cardSaved = 0, cardSeen = 0, cardT = 0, msF = 0, msAll = 0;
+    let sdSaved = 0, sdSeen = 0, sdT = 0;                    // tarjeta SD (ranura B, gcsd.js)
     // velocidad automatica: si un fotograma cuesta mas que su tiempo (16,7 ms a 60 Hz), el procesador emulado hace menos
     // instrucciones por fotograma (m.setCpuScale) para que la consola vaya a su velocidad; si sobra tiempo, vuelve a subir
     let slowS = 0, fineS = 0, autoCpu = true, cpuScale = 1, perLast = 1000 / 60, perfOn = false, perfGx = 0, perfCopy = 0; const perfAcc = { gx: 0, copy: 0 };
@@ -28371,7 +29172,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         tris: m.gx.stats.tris, msF, msAll, yMs, syncMs: m.gx.glb ? m.gx.glb.syncs.readMs : 0, syncAll: m.gx.glb ? Object.assign({}, m.gx.glb.syncs) : null, rumble: m.pad.map(p => (p ? p.rumble | 0 : 0)), msCpu, waitCpu, msPic, allCpu, idleB, latP, latHA, stA, hilos, misses, cpu: cpuScale, perfGx, perfCopy }, [buf]);
     }
 
+    // tarjeta SD: se manda entera (solo sectores escritos) cuando lleva 2 s sin cambiar, o al parar
+    function saveSd (force) {
+      if (!m || !m.sd || m.sd.dirty === sdSaved) return;
+      const t = Date.now();
+      if (sdSeen !== m.sd.dirty) { sdSeen = m.sd.dirty; sdT = t; }
+      if (!force && t - sdT < 2000) return;
+      sdSaved = m.sd.dirty;
+      const data = m.sd.save();
+      post({ t: 'sd', data: data.buffer }, [data.buffer]);
+    }
+
     function saveCard (force) {
+      saveSd(force);
       if (!m || !m.card || m.card.dirty === cardSaved) return;
       const t = Date.now();
       if (cardSeen !== m.card.dirty) { cardSeen = m.card.dirty; cardT = t; }
@@ -28427,7 +29240,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const t = now();
         if (gxPort && gxWait >= GXQ) { if (!waitT) { waitT = now(); ST.nWait++; } return; }                           // el hilo de graficos va atrasado: seguir cuando conteste
         turbo = turboOn && lowRun >= TURBO_RUN && m.frames > 2;
-        if (turbo) next = t;                                         // arranque rapido: sin esperar al reloj
+        // arranque rapido: sin esperar al reloj. Como mucho 8 veces la velocidad normal (un programa que lo dibuja todo
+        // por software, como el lanzador de ClassiCube, iria a x20 con la CPU en reposo), salvo durante una descarga
+        if (turbo) { if (m.bba && m.bba.net.busy()) next = t; else next = Math.max(next - (1000 / 60) * 7 / 8, t - 1000 / 60); }
         if (t < next - 0.5) { clearTimeout(timer); sleepT = t; sleepW = Math.max(0, next - t - 0.5); timer = setTimeout(tick, sleepW); return; }
         if (!one(t)) return;
         // cada cuanto ceder: ~34 ms si ceder es barato (mandos al dia); si el navegador lo retrasa (pagina oculta),
@@ -28452,6 +29267,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
               perfOn = true;
             } m.pikSpawn = d.pikSpawn !== false;   // Pikmin Emergency Spawn   // noPause / slice: solo para medir
             if (d.card) m.card.load(new Uint8Array(d.card));
+            if (d.sd && m.sd) m.sd.load(new Uint8Array(d.sd));
+            sdSaved = sdSeen = m.sd ? m.sd.dirty : 0;
             cardSaved = cardSeen = m.card.dirty;
             // el mando 1 conectado desde el principio (el juego busca los mandos al arrancar; sin el, luego no lo ve)
             m.pad[0] = { buttons: 0, x: 128, y: 128, cx: 128, cy: 128, l: 0, r: 0 };
@@ -28466,7 +29283,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const glOn = gxPort ? false : setGL(d.gl);
             if (d.dol) {
               const src = d.file;
-              m.bootDol(src instanceof Uint8Array ? src : src.url ? readerOf(src).slice(0, src.size) : new Uint8Array(new FileReaderSync().readAsArrayBuffer(src)));
+              const dolBytes = src instanceof Uint8Array ? src : src.url ? readerOf(src).slice(0, src.size) : new Uint8Array(new FileReaderSync().readAsArrayBuffer(src));
+              if (gcSdPrepareHomebrew && m.sd) await gcSdPrepareHomebrew(m.sd, dolBytes);   // ClassiCube: sus paquetes en la SD (gcsd.js)
+              m.bootDol(dolBytes);
             } else if (d.wii) await m.bootWiiDisc(readerOf(d.file));       // Wii (.rvz): particion del juego, IOS
             else await m.bootDisc(readerOf(d.file));
             m.loaded = true;
@@ -28692,7 +29511,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           this._msg(d);
         };
         const f = opts.file, file = f && f.url && typeof f.slice === 'function' && !(typeof Blob !== 'undefined' && f instanceof Blob) ? { url: f.url, size: f.size } : f;
-        const boot = { t: 'boot', autoCpu: opts.autoCpu !== false, perfGx: !!opts.perfGx, wii: !!opts.wii, cpiWii: +opts.cpiWii || 0, axWii: opts.axWii || '', zall: !!opts.zall, gxq: opts.gxq | 0, pikSpawn: opts.pikSpawn !== false, file, dol: !!opts.dol, gl: !!opts.gl, wide169: !!opts.wide169, hack60: !!opts.hack60, card: opts.card || null, rate: opts.rate, sound: opts.sound, noPause: !!opts.noPause, slice: opts.slice, chaos: opts.chaos ? Object.assign({}, opts.chaos) : null };
+        const boot = { t: 'boot', sd: opts.sd || null, autoCpu: opts.autoCpu !== false, perfGx: !!opts.perfGx, wii: !!opts.wii, cpiWii: +opts.cpiWii || 0, axWii: opts.axWii || '', zall: !!opts.zall, gxq: opts.gxq | 0, pikSpawn: opts.pikSpawn !== false, file, dol: !!opts.dol, gl: !!opts.gl, wide169: !!opts.wide169, hack60: !!opts.hack60, card: opts.card || null, rate: opts.rate, sound: opts.sound, noPause: !!opts.noPause, slice: opts.slice, chaos: opts.chaos ? Object.assign({}, opts.chaos) : null };
         if (split) {
           const pp = pch.slice(0, this.wp.length).map(c => c.ac.port1);
           boot.gxPort = ch.port1; boot.prepPorts = pp; if (opts.prepK !== undefined) boot.prepK = opts.prepK;
@@ -28713,8 +29532,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 'audio': if (this.sound) this.ext.audio.play(d.L, d.R); break;
         // la tarjeta que escribe el juego: al NGBSN Memory System (y su espejo de siempre). Antes solo iba al sitio
         // antiguo y, al volver a abrir el juego, se cargaba la copia del Memory System (sin las partidas nuevas)
+        case 'sd': this.savingSd = typeof SAVE_BRIDGE !== 'undefined' ? SAVE_BRIDGE.setBytes(GC_SD_KEY, new Uint8Array(d.data), 'GameCube', { now: true }) : null; break;
         case 'card': this.saving = typeof SAVE_BRIDGE !== 'undefined' ? SAVE_BRIDGE.setBytes(GC_CARD_KEY, new Uint8Array(d.data), this.wii ? 'Wii' : 'GameCube', { now: true }) : idbPut(GC_CARD_KEY, d.data); break;
-        case 'stopped': Promise.resolve(this.saving).then(() => this.onStopped && this.onStopped()); break;
+        case 'stopped': Promise.all([this.saving, this.savingSd]).then(() => this.onStopped && this.onStopped()); break;
         case 'gl': this.gx.glb = d.gl; this.gx.glErr = d.glErr; break;
         case 'err': this.err = d.msg; break;
         case 'snap': if (this.onSnap) this.onSnap(d); break;
@@ -30374,6 +31194,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 
   const GC_CARD_KEY = 'gc-tarjeta-A';                          // tarjeta de memoria de GameCube (2 MB)
+  const GC_SD_KEY = 'gc-sd-B';                                 // tarjeta SD de GameCube en la ranura B (gcsd.js: solo los sectores escritos)
 
   const idb = () => new Promise((ok, fail) => {
     if (typeof indexedDB === 'undefined') return fail(new Error('sin IndexedDB'));
@@ -30456,7 +31277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   const SAVE_BRIDGE = {
     // consola de una clave de partida (sin el prefijo)
     consoleOf (gid) {
-      if (gid === GC_CARD_KEY) return 'GameCube';
+      if (gid === GC_CARD_KEY || gid === GC_SD_KEY) return 'GameCube';
       if (gid.startsWith('nx_save_')) return 'Switch';
       if (gid.startsWith('n64-') || gid.startsWith('N64-')) return 'N64';
       if (/-nes$/.test(gid) || gid.startsWith('NES-')) return 'NES';
@@ -35876,8 +36697,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             GCEMU.disc = p.dol ? null : await gcDisc(p.file);          // datos del disco para la pantalla de informacion
             await ensureMemsys();
             const card = await SAVE_BRIDGE.getBytes(GC_CARD_KEY, p.wii ? 'Wii' : 'GameCube');   // NGBSN Memory System
+            const sd = p.wii ? null : await SAVE_BRIDGE.getBytes(GC_SD_KEY, 'GameCube');      // tarjeta SD (ranura B)
             const r = new GcRemote(this);
-            await r.start({ file: p.src || p.file, dol: p.dol, wii: !!p.wii, gl: GCEMU.useGL !== false, wide169: !!(this.launcher && this.launcher.opts && this.launcher.opts.widescreen), hack60: !!(this.launcher && this.launcher.opts && this.launcher.opts.hack60), card, rate: this.audio.rate(), chaos: this.launcher && this.launcher.opts.chaos,
+            await r.start({ file: p.src || p.file, dol: p.dol, wii: !!p.wii, gl: GCEMU.useGL !== false, sd, wide169: !!(this.launcher && this.launcher.opts && this.launcher.opts.widescreen), hack60: !!(this.launcher && this.launcher.opts && this.launcher.opts.hack60), card, rate: this.audio.rate(), chaos: this.launcher && this.launcher.opts.chaos,
               sound: !(util && util.target) || +this._var(util.target, 'sound_on') !== 0, noPause: !!this.gcNoPause, slice: this.gcSlice, split: this.gcSplit, prep: this.gcPrep, prepK: this.gcPrepK, zall: this.gcZall, gxq: this.gcGxq, cpiWii: this.gcCpiWii, autoCpu: this.gcAutoCpu, perfGx: this.gcPerfGx, axWii: this.gcAxWii, pikSpawn: !this.launcher || this.launcher.opts.pikspawn !== false,
               glMain: typeof WebGL2RenderingContext !== 'undefined' });   // gcNoPause: pruebas
             GCEMU.m = r; this.gcM = r; this.gcUseGL = r.gx.glb; this.gcCardSaved = 0;
@@ -35904,12 +36726,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           const d = await SAVE_BRIDGE.getBytes(GC_CARD_KEY, p.wii ? 'Wii' : 'GameCube');   // NGBSN Memory System
 
           if (d) m.card.load(new Uint8Array(d));
+          if (m.sd && !p.wii) {                                       // tarjeta SD (ranura B) del NGBSN Memory System
+            const sd = await SAVE_BRIDGE.getBytes(GC_SD_KEY, 'GameCube');
+            if (sd) m.sd.load(new Uint8Array(sd));
+            this.gcSdSaved = m.sd.dirty;
+          }
 
           this.gcCardSaved = m.card.dirty;
 
         }
 
-        if (p.dol) { m.bootDol(p.file instanceof Uint8Array ? p.file : new Uint8Array(await p.file.arrayBuffer())); GCEMU.disc = null; }   // el menu ya puede haberlo leido entero
+        if (p.dol) { const dolBytes = p.file instanceof Uint8Array ? p.file : new Uint8Array(await p.file.arrayBuffer()); if (m.sd) await gcSdPrepareHomebrew(m.sd, dolBytes); m.bootDol(dolBytes); GCEMU.disc = null; }   // el menu ya puede haberlo leido entero
 
         else if (p.wii) {
 
@@ -36090,6 +36917,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     _gcSaveCard (force) {
 
       const m = GCEMU.m;
+
+      // tarjeta SD (ranura B, consola en el hilo principal): cuando lleve 2 s sin escribir
+      if (m && !m.remote && m.sd && m.sd.dirty !== this.gcSdSaved) {
+        const t = Date.now();
+        if (this.gcSdSeen !== m.sd.dirty) { this.gcSdSeen = m.sd.dirty; this.gcSdT = t; }
+        if (force || t - this.gcSdT >= 2000) { this.gcSdSaved = m.sd.dirty; SAVE_BRIDGE.setBytes(GC_SD_KEY, m.sd.save(), 'GameCube'); }
+      }
 
       if (!m || !m.card || m.card.dirty === this.gcCardSaved) return;
 
@@ -37676,6 +38510,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // una version nueva (al acabar la animacion de entrada) y siempre con la insignia de debajo del logo.
   const NGBSN_VERSION = NGBSN_ENGINE_VERSION;
   const NGBSN_CHANGELOG = [
+    { v: '7.49', f: '06-12-2026', t: 'GameCube: red y tarjeta SD', i: [
+      'Adaptador de red de la GameCube: los programas hechos con libogc (ClassiCube) se conectan y descargan por internet. El emulador hace de router: da la direccion, resuelve los nombres y baja cada archivo con el navegador.',
+      'Tarjeta SD en la ranura B, guardada en el NGBSN Memory System: lo que descarga o guarda el programa sigue ahi la proxima vez.',
+      'ClassiCube funciona sin depender de nada: el emulador pone en la SD sus propios paquetes de texturas y sonidos (de su GitHub). Al arrancar pregunta si descargar los recursos de Minecraft: contesta No. (Para tener tambien la musica y los sonidos de Minecraft, cuyos servidores no dejan descargar desde una pagina, se puede dejar abierto proxy_red.py en el PC; es opcional.)',
+      'La consola en reposo (bit POW) ya no gasta tiempo: ClassiCube va unas 19 veces mas rapido en sus menus y descargas.'] },
     { v: '7.48', f: '03-12-2026', t: 'GameCube: homebrew con libogc (ClassiCube)', i: [
       'Arreglado "Maximum call stack size exceeded" al leer o escribir una direccion del hardware sin aparato (ClassiCube lee 0xCC00688C): ahora da 0, como la consola.',
       'Los .dol sueltos arrancan con las interrupciones de pantalla que deja la consola al encenderse: los programas hechos con libogc ya no se quedan esperando la primera imagen.',
