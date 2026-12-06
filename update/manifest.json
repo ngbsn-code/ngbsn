@@ -1,8 +1,8 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.49",
-  "motor": "NGBSN Emulator 7.49",
+  "version": "7.50",
+  "motor": "NGBSN Emulator 7.50",
   "fecha": "2026-12-06",
   "compatibilidad": {
     "apiBloques": 1,
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.49.js",
-      "tamano": 8056171,
-      "sha256": "296c31077bb8a1663669c9463ab5a4535d181af6f9e3dbafdbc9034fdac9a555"
+      "ruta": "ngbsn-engine-7.50.js",
+      "tamano": 8046041,
+      "sha256": "72a54704c89915245ba9a2ae7c81284201443272a16460b87e697520e250ffc1"
     }
   ],
-  "notas": "7.49: GameCube con red (adaptador BBA y router virtual) y tarjeta SD en la ranura B; ClassiCube descarga y juega sin depender de nada; consola en reposo sin gastar tiempo"
+  "notas": "GameCube: la red usa un intermediario en internet (Cloudflare Workers) para los servidores que no dejan descargar desde una pagina. ClassiCube ya baja la musica y los sonidos de Minecraft sin tener nada abierto en el PC."
 }
