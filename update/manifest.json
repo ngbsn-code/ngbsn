@@ -1,9 +1,9 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.50",
-  "motor": "NGBSN Emulator 7.50",
-  "fecha": "2026-12-06",
+  "version": "7.51",
+  "motor": "NGBSN Emulator 7.51",
+  "fecha": "2026-12-08",
   "compatibilidad": {
     "apiBloques": 1,
     "sb3Minimo": null
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.50.js",
-      "tamano": 8046041,
-      "sha256": "72a54704c89915245ba9a2ae7c81284201443272a16460b87e697520e250ffc1"
+      "ruta": "ngbsn-engine-7.51.js",
+      "tamano": 8190938,
+      "sha256": "33f60453a9aa4d740605ae959beccf3eada1df44b580d11698c0289d25484cc0"
     }
   ],
-  "notas": "GameCube: la red usa un intermediario en internet (Cloudflare Workers) para los servidores que no dejan descargar desde una pagina. ClassiCube ya baja la musica y los sonidos de Minecraft sin tener nada abierto en el PC."
+  "notas": "Switch (3D All-Stars): el logo de Super Mario Sunshine sale entero; la cara de Mario 64 sale entera; Mario 64 funciona con WebGL (ya no se pierde la GPU ni sale la imagen negra)."
 }
