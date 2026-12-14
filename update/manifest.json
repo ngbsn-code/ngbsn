@@ -1,8 +1,8 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.52",
-  "motor": "NGBSN Emulator 7.52",
+  "version": "7.53",
+  "motor": "NGBSN Emulator 7.53",
   "fecha": "2026-12-13",
   "compatibilidad": {
     "apiBloques": 1,
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.52.js",
-      "tamano": 8197825,
-      "sha256": "5cebd2261308b22fb0b8ab7779b5290dc9ccb0e4ccec0ba8b7916242c8935ba3"
+      "ruta": "ngbsn-engine-7.53.js",
+      "tamano": 8198447,
+      "sha256": "ffdde029e22fb33294fcb15a87a1d6d1209e9ac67e72f0224b8bf435571f3f0c"
     }
   ],
-  "notas": "Switch (3D All-Stars): el video de la intro de Super Mario Sunshine sale con sus colores; el titulo de Mario 64 se ve bien con WebGL; dos instrucciones de los shaders (XMAD e I2F) se leen completas."
+  "notas": "Switch (3D All-Stars): Mario 64 va un 40 % mas rapido (la memoria ya no reordena su lista de bloques en cada lectura)."
 }
