@@ -1,9 +1,9 @@
 {
   "formato": "ngbsn-update",
   "version_formato": 1,
-  "version": "7.51",
-  "motor": "NGBSN Emulator 7.51",
-  "fecha": "2026-12-08",
+  "version": "7.52",
+  "motor": "NGBSN Emulator 7.52",
+  "fecha": "2026-12-13",
   "compatibilidad": {
     "apiBloques": 1,
     "sb3Minimo": null
@@ -13,10 +13,10 @@
     {
       "id": "engine",
       "rol": "engine",
-      "ruta": "ngbsn-engine-7.51.js",
-      "tamano": 8190938,
-      "sha256": "33f60453a9aa4d740605ae959beccf3eada1df44b580d11698c0289d25484cc0"
+      "ruta": "ngbsn-engine-7.52.js",
+      "tamano": 8197825,
+      "sha256": "5cebd2261308b22fb0b8ab7779b5290dc9ccb0e4ccec0ba8b7916242c8935ba3"
     }
   ],
-  "notas": "Switch (3D All-Stars): el logo de Super Mario Sunshine sale entero; la cara de Mario 64 sale entera; Mario 64 funciona con WebGL (ya no se pierde la GPU ni sale la imagen negra)."
+  "notas": "Switch (3D All-Stars): el video de la intro de Super Mario Sunshine sale con sus colores; el titulo de Mario 64 se ve bien con WebGL; dos instrucciones de los shaders (XMAD e I2F) se leen completas."
 }

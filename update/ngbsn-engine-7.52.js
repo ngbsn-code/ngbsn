@@ -17,7 +17,7 @@
 (function (Scratch) {
   // version del motor y de la API de bloques (la que esperan los bloques del proyecto .sb3). El cargador de
   // actualizaciones (updater.js, al final) las mira antes de arrancar el motor
-  const NGBSN_ENGINE_VERSION = '7.51';
+  const NGBSN_ENGINE_VERSION = '7.52';
   const NGBSN_API_BLOQUES = 1;
   const NGBSN_ENGINE = function (Scratch) {
 
@@ -24177,6 +24177,31 @@ registerProcessor('ngbsn-out', NgbsnOut);
   // =====================================================================================================================
   const NXSH_F32 = new Float32Array(1), NXSH_U32 = new Uint32Array(NXSH_F32.buffer);
   const nxshF = u => { NXSH_U32[0] = u >>> 0; const f = NXSH_F32[0]; return Object.is(f, -0) ? '-0' : f !== f ? 'NaN' : f === Infinity ? 'Infinity' : f === -Infinity ? '-Infinity' : String(f); };
+  // XMAD: campos segun la variante (registro 0x5B, inmediato 0x36, RC 0x51, CR 0x4E). mode: 0 C, 1 CLO, 2 CHI, 3 CSFU, 4 CBCC
+  // (CBCC suma B << 16: es el paso que completa las multiplicaciones de 32 bits; sin el, el video YUV de Sunshine salia saturado)
+  function nxXmadTop (hi) { const t7 = (hi & 0xFE000000) >>> 0; return (t7 === 0x36000000 || t7 === 0x4E000000) ? t7 : ((hi & 0xFF800000) >>> 0); }
+  function nxXmadBits (top, bit) {
+    const fld = (k, l) => { let v = 0; for (let j = 0; j < l; j++) v |= bit(k + j) << j; return v; };
+    const x = { hiA: bit(53), sgA: bit(48), sgB: bit(49), hiB: 0, psl: 0, mrg: 0, mode: 0 };
+    if (top === 0x5B000000 || top === 0x36000000) { x.hiB = bit(35); x.psl = bit(36); x.mrg = bit(37); x.mode = fld(50, 3); }
+    else if (top === 0x51000000) { x.hiB = bit(52); x.mode = fld(50, 2); }
+    else { x.hiB = bit(52); x.psl = bit(55); x.mrg = bit(56); x.mode = fld(50, 2); }
+    return x;
+  }
+  // I2F: formato del entero (bits 10-11: U8, U16, U32, U64) y selector de byte/medio (41-42), signo (13), abs (49), neg (45).
+  // Antes se convertia el registro entero: tras un XMAD.CBCC el video de Sunshine (byte alto elegido) salia en blanco
+  function nxI2fExpr (bit, x, glsl) {
+    const fmt = bit(10) | (bit(11) << 1), sel = bit(41) | (bit(42) << 1), sg = bit(13);
+    let e;
+    if (fmt === 0 || fmt === 1) {
+      const w = fmt === 0 ? 8 : 16, up = 32 - w - 8 * sel, dn = 32 - w;
+      if (glsl) e = sg ? ('float((int(' + x + ') << ' + up + ') >> ' + dn + ')') : ('float((' + x + ' >> ' + (8 * sel) + 'u) & ' + ((1 << w) - 1) + 'u)');
+      else e = sg ? ('((' + x + ' << ' + up + ') >> ' + dn + ')') : ('((' + x + ' >>> ' + (8 * sel) + ') & ' + ((1 << w) - 1) + ')');
+    } else e = glsl ? (sg ? 'float(int(' + x + '))' : 'float(' + x + ')') : (sg ? '(' + x + ' | 0)' : '(' + x + ' >>> 0)');
+    if (bit(49) && sg) e = (glsl ? 'abs(' : 'Math.abs(') + e + ')';
+    if (bit(45)) e = '(-(' + e + '))';
+    return e;
+  }
   function nxBranchOff (lo, hi) { let off = ((lo >>> 20) | ((hi & 0xFFF) << 12)); if (off & 0x800000) off -= 0x1000000; return off >> 3; }
   // instruccion final de un shader (la que sigue al EXIT sin predicado que nadie salta) o -1 si no esta en words
   function nxShaderEnd (words) {
@@ -24309,7 +24334,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
         let e = BF; if (bit(49)) e = 'Math.abs(' + e + ')'; if (bit(45)) e = '(-' + e + ')';
         if (bit(42)) e = ['Math.round(' + e + ')', 'Math.floor(' + e + ')', 'Math.ceil(' + e + ')', 'Math.trunc(' + e + ')'][(hi >>> 7) & 3];
         s = W(d, sat(e, bit(50)));
-      } else if (is3(0x5CB80000, 0x4CB80000, 0x38B80000)) s = W(d, bit(13) ? '(' + BU + ' | 0)' : '(' + BU + ' >>> 0)');   // I2F
+      } else if (is3(0x5CB80000, 0x4CB80000, 0x38B80000)) s = W(d, nxI2fExpr(bit, BU, false));   // I2F
       else if (is3(0x5CB00000, 0x4CB00000, 0x38B00000)) {                                                 // F2I
         s = bit(12) ? WU(d, '(Math.max(-2147483648, Math.min(2147483647, Math.trunc(' + BF + ') || 0)) >>> 0)') : WU(d, '(Math.max(0, Math.min(4294967295, Math.trunc(' + BF + ') || 0)) >>> 0)');
       } else if (is3(0x5C100000, 0x4C100000, 0x38100000)) {                                               // IADD
@@ -24364,16 +24389,16 @@ registerProcessor('ngbsn-out', NgbsnOut);
         s = '{ const _ga = ' + addrE + '; if (C.w32) {';
         for (let k = 0; k < cnt; k++) s += 'C.w32(_ga + ' + (k * 4) + ', ' + RU(d === 255 ? 255 : d + k) + ');';
         s += ' } }';
-      } else if (((hi & 0xFF800000) >>> 0) === 0x5B000000 || ((hi & 0xFF800000) >>> 0) === 0x4E000000 || ((hi & 0xFF800000) >>> 0) === 0x51000000 || ((hi & 0xFE000000) >>> 0) === 0x36000000) {   // XMAD (16x16->32 multiply-add de Maxwell)
-        const top = (hi & 0xFF800000) >>> 0;
-        const hiA = bit(53), hiB = bit(35), psl = bit(36), mrg = bit(37);
-        const sa = hiA ? '(' + RU(a) + ' >>> 16)' : '(' + RU(a) + ' & 0xFFFF)';
+      } else if (((hi & 0xFF800000) >>> 0) === 0x5B000000 || ((hi & 0xFE000000) >>> 0) === 0x4E000000 || ((hi & 0xFF800000) >>> 0) === 0x51000000 || ((hi & 0xFE000000) >>> 0) === 0x36000000) {   // XMAD (16x16->32 multiply-add de Maxwell)
+        const top = nxXmadTop(hi), xm = nxXmadBits(top, bit);
+        const half = (v, h, sg) => h ? (sg ? '(' + v + ' >> 16)' : '(' + v + ' >>> 16)') : (sg ? '((' + v + ' << 16) >> 16)' : '(' + v + ' & 0xFFFF)');
         const rawB = top === 0x5B000000 ? RU(b) : top === 0x4E000000 ? ('CU[' + cbBank + '][' + cbOff + ']') : top === 0x51000000 ? RU(c) : String(imm19 & 0xFFFF);
-        const sb = (top !== 0x36000000 && hiB) ? '(' + rawB + ' >>> 16)' : '(' + rawB + ' & 0xFFFF)';
+        const sa = half(RU(a), xm.hiA, xm.sgA), sb = half(rawB, top !== 0x36000000 && xm.hiB, xm.sgB);
         let prod = 'Math.imul(' + sa + ', ' + sb + ')';
-        if (psl) prod = '(' + prod + ' << 16)';
-        const rc = top === 0x51000000 ? ('CU[' + cbBank + '][' + cbOff + ']') : RU(c);
-        s = mrg ? WU(d, '(((' + prod + ' + ' + rc + ') & 0xFFFF) | ((' + rawB + ' & 0xFFFF) << 16)) >>> 0') : WU(d, '(' + prod + ' + ' + rc + ') >>> 0');
+        if (xm.psl) prod = '(' + prod + ' << 16)';
+        const rc0 = top === 0x51000000 ? ('CU[' + cbBank + '][' + cbOff + ']') : RU(c);
+        const rc = xm.mode === 1 ? '(' + rc0 + ' & 0xFFFF)' : xm.mode === 2 ? '(' + rc0 + ' >>> 16)' : xm.mode === 4 ? '((' + rawB + ' << 16) + ' + rc0 + ')' : rc0;
+        s = xm.mrg ? WU(d, '(((' + prod + ' + ' + rc + ') & 0xFFFF) | ((' + rawB + ' & 0xFFFF) << 16)) >>> 0') : WU(d, '(' + prod + ' + ' + rc + ') >>> 0');
       } else if (is3(0x5BE00000, 0x4BE00000, 0x36E00000)) {                                              // LOP3 (tabla booleana de 3 entradas de Maxwell)
         const lut = (hi >>> 16) & 0xFF;
         s = '{ const _a = ' + RU(a) + ', _b = ' + BU + ', _c = ' + RU(c) + '; let _r = 0;';
@@ -24479,7 +24504,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
   // vs = true: el mismo traductor genera el shader de VERTICES (EXIT escribe gl_Position, ALD/AST de atributos, sin IPA,
   // texturas ni KIL). Asi el VS tiene todas las instrucciones y los saltos del FS (el VS propio solo tenia coma flotante)
   function nxCompileGlslFs (words, vs) {
-    const EXITS = vs ? '{ float _w = _pos.w; gl_Position = vec4((_pos.x * uVp0.x + uVp1.x * _w) * uVp1.w - _w, (_pos.y * uVp0.y + uVp1.y * _w) * uVp0.w - _w, (_pos.z * uVp0.z + uVp1.z * _w) * 2.0 - _w, _w); return; }' : 'oCol = vec4(R[0], R[1], R[2], R[3]); return;';
+    const EXITS = vs ? '{ float _w = _pos.w; gl_Position = vec4((_pos.x * uVp0.x + uVp1.x * _w) * uVp1.w - _w, (_pos.y * uVp0.y + uVp1.y * _w) * uVp0.w - _w, (_pos.z * uVp0.z + uVp1.z * _w) * 2.0 - _w, _w); return; }' : 'oCol = vec4(uintBitsToFloat(R[0]), uintBitsToFloat(R[1]), uintBitsToFloat(R[2]), uintBitsToFloat(R[3])); return;';
     let n = words.length >> 1;
     const ins = [];
     for (let i = 0; i < n; i++) ins.push([words[2 * i] >>> 0, words[2 * i + 1] >>> 0]);
@@ -24497,11 +24522,13 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (f === 'NaN' || f === 'Infinity' || f === '-Infinity') return '0.0';
       return (f.includes('.') || f.includes('e') || f.includes('E')) ? f : (f + '.0');
     };
-    const R = r => (r === 255 || r >= 64) ? '0.0' : ('R[' + r + ']');
-    const RU = r => (r === 255 || r >= 64) ? '0u' : ('floatBitsToUint(R[' + r + '])');
-    const RI = r => (r === 255 || r >= 64) ? '0' : ('floatBitsToInt(R[' + r + '])');
-    const W = (r, e) => (r === 255 || r >= 64) ? '' : ('R[' + r + '] = ' + e + ';');
-    const WU = (r, e) => (r === 255 || r >= 64) ? '' : ('R[' + r + '] = uintBitsToFloat(' + e + ');');
+    // registros como uint (bits): con float R[64] los enteros pequenos (indices de LDC, contadores) son desnormales y la
+    // GPU (ANGLE/D3D) los dejaba en 0; el titulo de Mario 64 salia en blanco y negro en WebGL al leer el LDC equivocado
+    const R = r => (r === 255 || r >= 64) ? '0.0' : ('uintBitsToFloat(R[' + r + '])');
+    const RU = r => (r === 255 || r >= 64) ? '0u' : ('R[' + r + ']');
+    const RI = r => (r === 255 || r >= 64) ? '0' : ('int(R[' + r + '])');
+    const W = (r, e) => (r === 255 || r >= 64) ? '' : ('R[' + r + '] = floatBitsToUint(' + e + ');');
+    const WU = (r, e) => (r === 255 || r >= 64) ? '' : ('R[' + r + '] = (' + e + ');');
     const cbList = [], cbMap = new Map(), texSlots = [], texMap = new Map();
     let maxAttr = -1, ok = true, usesLdc = false, ldcBank = 1, vsPos = false;
     const stmts = [];
@@ -24527,7 +24554,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
           if (cbList.length >= 256) { const fl = globalThis.NGBSN_NX_GLSLFAIL || (globalThis.NGBSN_NX_GLSLFAIL = {}); fl.cb256 = (fl.cb256 || 0) + 1; ok = false; return '0.0'; }
           idx = cbList.length; cbMap.set(key, idx); cbList.push([cbBank, cbOff]);
         }
-        return (vs ? 'uVCB[' : 'uCB[') + (idx >> 2) + '][' + (idx & 3) + ']';
+        return 'uintBitsToFloat(' + (vs ? 'uVCB[' : 'uCB[') + (idx >> 2) + '][' + (idx & 3) + '])';
       };
       const t12 = (hi & 0xFFF00000) >>> 0, t13 = (hi & 0xFFF80000) >>> 0, ti = (hi & 0xFEF80000) >>> 0;
       const is3 = (rr, rc, ri) => t13 === rr || t13 === rc || ti === ri;
@@ -24577,7 +24604,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
         if (bit(50)) e = 'clamp(' + e + ', 0.0, 1.0)';
         s = W(d, e);
       } else if (is3(0x5CB80000, 0x4CB80000, 0x38B80000)) {
-        s = W(d, bit(13) ? ('float(int(' + bu(0x5CB80000, 0x4CB80000) + '))') : ('float(' + bu(0x5CB80000, 0x4CB80000) + ')'));
+        s = W(d, nxI2fExpr(bit, bu(0x5CB80000, 0x4CB80000), true));
       } else if (is3(0x5CB00000, 0x4CB00000, 0x38B00000)) {
         s = WU(d, bit(12) ? ('uint(int(' + bf(0x5CB00000, 0x4CB00000) + '))') : ('uint(max(' + bf(0x5CB00000, 0x4CB00000) + ', 0.0))'));
       }
@@ -24660,15 +24687,17 @@ registerProcessor('ngbsn-out', NgbsnOut);
         const x = sg ? RI(a) : RU(a), y = sg ? ('int(' + bu(0x5C200000, 0x4C200000) + ')') : bu(0x5C200000, 0x4C200000);
         const e = '(' + cond + ' ? min(' + x + ', ' + y + ') : max(' + x + ', ' + y + '))';
         s = WU(d, sg ? ('uint(' + e + ')') : e);
-      } else if (((hi & 0xFF800000) >>> 0) === 0x5B000000 || ((hi & 0xFF800000) >>> 0) === 0x4E000000 || ((hi & 0xFE000000) >>> 0) === 0x36000000) {
-        const top = (hi & 0xFF800000) >>> 0;
-        const hiA = bit(53), hiB = bit(35), psl = bit(36), mrg = bit(37);
-        const sa = hiA ? ('(' + RU(a) + ' >> 16u)') : ('(' + RU(a) + ' & 65535u)');
-        const rawB = top === 0x5B000000 ? RU(b) : top === 0x4E000000 ? ('floatBitsToUint(' + cbRef() + ')') : ((imm19 & 65535) + 'u');
-        const sb = (top !== 0x36000000 && hiB) ? ('(' + rawB + ' >> 16u)') : ('(' + rawB + ' & 65535u)');
+      } else if (((hi & 0xFF800000) >>> 0) === 0x5B000000 || ((hi & 0xFE000000) >>> 0) === 0x4E000000 || ((hi & 0xFF800000) >>> 0) === 0x51000000 || ((hi & 0xFE000000) >>> 0) === 0x36000000) {
+        const top = nxXmadTop(hi), xm = nxXmadBits(top, bit);
+        const half = (v, h, sg) => h ? (sg ? 'uint(int(' + v + ') >> 16)' : '(' + v + ' >> 16u)') : (sg ? 'uint((int(' + v + ') << 16) >> 16)' : '(' + v + ' & 65535u)');
+        // XMAD RC (0x51000000): B es el registro del campo c y C sale del constant buffer, como en el interprete
+        const rawB = top === 0x5B000000 ? RU(b) : top === 0x4E000000 ? ('floatBitsToUint(' + cbRef() + ')') : top === 0x51000000 ? RU(c) : ((imm19 & 65535) + 'u');
+        const sa = half(RU(a), xm.hiA, xm.sgA), sb = half(rawB, top !== 0x36000000 && xm.hiB, xm.sgB);
         let prod = '(' + sa + ' * ' + sb + ')';
-        if (psl) prod = '(' + prod + ' << 16u)';
-        s = mrg ? WU(d, '(((' + prod + ' + ' + RU(c) + ') & 65535u) | ((' + rawB + ' & 65535u) << 16u))') : WU(d, '(' + prod + ' + ' + RU(c) + ')');
+        if (xm.psl) prod = '(' + prod + ' << 16u)';
+        const rc0 = top === 0x51000000 ? ('floatBitsToUint(' + cbRef() + ')') : RU(c);
+        const rc = xm.mode === 1 ? '(' + rc0 + ' & 65535u)' : xm.mode === 2 ? '(' + rc0 + ' >> 16u)' : xm.mode === 4 ? '((' + rawB + ' << 16u) + ' + rc0 + ')' : rc0;
+        s = xm.mrg ? WU(d, '(((' + prod + ' + ' + rc + ') & 65535u) | ((' + rawB + ' & 65535u) << 16u))') : WU(d, '(' + prod + ' + ' + rc + ')');
       } else if (is3(0x5BE00000, 0x4BE00000, 0x36E00000)) {
         const lut = (hi >>> 16) & 0xFF;
         s = '{ uint _a = ' + RU(a) + ', _b = ' + bu(0x5BE00000, 0x4BE00000) + ', _c = ' + RU(c) + ', _r = 0u;';
@@ -24699,7 +24728,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
         if (bit(40)) B = '(~' + B + ')';
         const res = op === 3 ? B : ('(' + A + [' & ', ' | ', ' ^ '][op] + B + ')');
         const pDst = (hi >>> 16) & 7, pMode = (hi >>> 12) & 3;
-        s = '{ uint _lr = ' + res + ';' + (d < 64 ? ' R[' + d + '] = uintBitsToFloat(_lr);' : '');
+        s = '{ uint _lr = ' + res + ';' + (d < 64 ? ' R[' + d + '] = _lr;' : '');
         if (pDst < 7) {
           const pc = pMode === 0 ? 'false' : pMode === 1 ? 'true' : pMode === 2 ? '(_lr == 0u)' : '(_lr != 0u)';
           s += ' P[' + pDst + '] = ' + pc + ';';
@@ -24760,6 +24789,9 @@ registerProcessor('ngbsn-out', NgbsnOut);
         fl[fk] = (fl[fk] || 0) + 1;
         ok = false; break;
       }
+      // copia de bits sin pasar por float: floatBitsToUint(uintBitsToFloat(x)) aplana a 0 los enteros pequenos (desnormales)
+      // en ANGLE/D3D; el video de la intro de Sunshine (YUV a RGB con constantes enteras) salia negro en WebGL
+      if (s) s = s.replace(/floatBitsToUint\(uintBitsToFloat\(((?:uCB|R)\[\d+\](?:\[\d+\])?)\)\)/g, '$1');
       if (s && (pg !== 7 || pn)) s = (pg === 7 ? 'if (false) {' : 'if (' + (pn ? '!' : '') + 'P[' + pg + ']) {') + s + '}';
       if (branches) {
         if (t12 === 0xE2400000) { if (!(pg === 7 && pn)) seq.push({ i, t: i + 1 + nxBranchOff(lo, hi), pg, pn }); }
@@ -24802,10 +24834,10 @@ registerProcessor('ngbsn-out', NgbsnOut);
     const hdr = vs ? [
       '#version 300 es',
       'layout(location=0) in vec4 aI0; layout(location=1) in vec4 aI1; layout(location=2) in vec4 aI2; layout(location=3) in vec4 aI3; layout(location=4) in vec4 aVid;',
-      'uniform vec4 uVCB[64]; uniform vec4 uVp0; uniform vec4 uVp1;',
+      'uniform uvec4 uVCB[64]; uniform vec4 uVp0; uniform vec4 uVp1;',
       'out vec4 vA0; out vec4 vA1; out vec4 vA2; out vec4 vA3; out vec4 vA4; out vec4 vA5; out vec4 vA6; out vec4 vA7;',
       'void main () {',
-      '  float R[64]; for (int i = 0; i < 64; i++) R[i] = 0.0;',
+      '  uint R[64]; for (int i = 0; i < 64; i++) R[i] = 0u;',
       '  bool P[8]; for (int i = 0; i < 8; i++) P[i] = false; P[7] = true;',
       '  vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);',
       '  vA0 = vec4(0.0); vA1 = vec4(0.0); vA2 = vec4(0.0); vA3 = vec4(0.0); vA4 = vec4(0.0); vA5 = vec4(0.0); vA6 = vec4(0.0); vA7 = vec4(0.0);'
@@ -24814,12 +24846,12 @@ registerProcessor('ngbsn-out', NgbsnOut);
       'precision highp float;',
       'in vec4 vA0; in vec4 vA1; in vec4 vA2; in vec4 vA3;',
       maxAttr > 3 ? 'in vec4 vA4; in vec4 vA5; in vec4 vA6; in vec4 vA7;' : '',   // solo si hacen falta: el VS generico de draw() tiene 4
-      'uniform vec4 uCB[64];',
-      usesLdc ? 'uniform vec4 uLdc[32];' : '',
+      'uniform uvec4 uCB[64];',
+      usesLdc ? 'uniform uvec4 uLdc[32];' : '',
       'uniform sampler2D uTex0; uniform sampler2D uTex1; uniform sampler2D uTex2; uniform sampler2D uTex3;',
       'out vec4 oCol;',
       'void main () {',
-      '  float R[64]; for (int i = 0; i < 64; i++) R[i] = 0.0;',
+      '  uint R[64]; for (int i = 0; i < 64; i++) R[i] = 0u;',
       '  bool P[8]; for (int i = 0; i < 8; i++) P[i] = false; P[7] = true;'
     ];
     let body;
@@ -24836,7 +24868,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
     }
     body = body.split('@TX').join('textureLod').split('@TE').join(', 0.0');
     return {
-      glsl: hdr.filter(Boolean).join('\n') + '\n' + body + '\n  ' + (vs ? EXITS : 'oCol = vec4(R[0], R[1], R[2], R[3]);') + '\n}\n',
+      glsl: hdr.filter(Boolean).join('\n') + '\n' + body + '\n  ' + (vs ? EXITS : 'oCol = vec4(uintBitsToFloat(R[0]), uintBitsToFloat(R[1]), uintBitsToFloat(R[2]), uintBitsToFloat(R[3]));') + '\n}\n',
       texSlots,
       cbList,
       cbBanks: [...new Set(cbList.map(x => x[0]))],
@@ -24887,7 +24919,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
           if (vcbList.length >= 256) { const fl = globalThis.NGBSN_NX_GLSLFAIL || (globalThis.NGBSN_NX_GLSLFAIL = {}); fl.vcb256 = (fl.vcb256 || 0) + 1; ok = false; return '0.0'; }
           idx = vcbList.length; vcbMap.set(key, idx); vcbList.push([cbBank, cbOff]); cbBanks.add(cbBank);
         }
-        return 'uVCB[' + (idx >> 2) + '][' + (idx & 3) + ']';
+        return 'uintBitsToFloat(uVCB[' + (idx >> 2) + '][' + (idx & 3) + '])';
       };
       const t12 = (hi & 0xFFF00000) >>> 0, t13 = (hi & 0xFFF80000) >>> 0;
       const is3 = (rr, rc, ri) => t13 === rr || t13 === rc || t13 === ri;
@@ -24987,7 +25019,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
     const hdr = [
       '#version 300 es',
       'layout(location=0) in vec4 aI0; layout(location=1) in vec4 aI1; layout(location=2) in vec4 aI2; layout(location=3) in vec4 aI3; layout(location=4) in vec4 aVid;',
-      'uniform vec4 uVCB[64]; uniform vec4 uVp0; uniform vec4 uVp1;',
+      'uniform uvec4 uVCB[64]; uniform vec4 uVp0; uniform vec4 uVp1;',
       'out vec4 vA0; out vec4 vA1; out vec4 vA2; out vec4 vA3; out vec4 vA4; out vec4 vA5; out vec4 vA6; out vec4 vA7;',
       'void main () {',
       '  float R[64]; for (int i = 0; i < 64; i++) R[i] = 0.0;',
@@ -25198,6 +25230,21 @@ registerProcessor('ngbsn-out', NgbsnOut);
   }
   // R8 con swizzle (R, 0, 0, 1) y RG8 (0x18) con (R, G, 0, 1): en WebGL un R8 / RG8 se lee exactamente asi, de modo que
   // basta desordenar los bytes (sin pasar a RGBA). Devuelve los bytes seguidos (W * bpp por fila) o null
+  // firma rapida del contenido de una textura (512 muestras de 4 bytes repartidas por su memoria). Lo que escribe la CPU
+  // del juego (los fotogramas del video de la intro de Super Mario Sunshine) no pasa por markWrite: sin esto WebGL se
+  // quedaba con la primera copia (negra, el video empieza fundido desde negro) y la pantalla no salia nunca
+  function nxTexSig (t) {
+    const sp = t.sp; if (!sp || !sp.u8) return 0;
+    const u8 = sp.u8, o = sp.off, n = Math.max(0, Math.min(t.bytes || 0, u8.length - o));
+    if (n < 4) return 0;
+    const step = Math.max(4, Math.floor(n / 512) & ~3);
+    let h = 0x811C9DC5 ^ n;
+    for (let i = 0; i + 4 <= n; i += step) {
+      const a = o + i;
+      h = Math.imul(h ^ (u8[a] | (u8[a + 1] << 8) | (u8[a + 2] << 16) | (u8[a + 3] << 24)), 0x01000193);
+    }
+    return h >>> 0;
+  }
   function nxTexRaw (t, reuse) {
     if (t.bc || !t.sp || !t.levels[0]) return null;
     const sw = t.sw || [];
@@ -26084,14 +26131,19 @@ registerProcessor('ngbsn-out', NgbsnOut);
   class NxGpuGL {
     constructor (gpu, gl) {
       this.gpu = gpu; this.gl = gl;
+      // sin recorte por z, como el raster por software: la profundidad se limita a [0, 1] en vez de quitar el triangulo
+      // (el video de la intro de Super Mario Sunshine, con z de estilo GameCube, quedaba fuera y no se veia nada)
+      try { const dc = gl.getExtension('EXT_depth_clamp'); if (dc) { gl.enable(dc.DEPTH_CLAMP_EXT); this.depthClamp = true; } } catch (e) {}
       this.fbos = new Map();                                  // cpuAddr -> { fbo, col, dep, W, H, dirty }
       this.texs = new Map();                                  // key -> { tex, W, H }
       this.fsProgs = new Map();                               // glsl -> { prog, uCB, uTex }
       this.vfProgs = new Map();                               // vsGlsl+'\0'+fsGlsl -> { prog, uVCB, uVp0, uVp1, uCB, uTex }
       this.vbuf = new Float32Array(20 * 3 * 2048);            // pos(4) + A0(4) + A1(4) + A2(4) + A3(4)
       this.vbufRaw = new Float32Array(16 * 3 * 2048);         // aI0(4) + aI1(4) + aI2(4) + aI3(4) para VS 100% GPU
-      this.cbTmp = new Float32Array(256);                     // 4 bancos x 64 floats (uCB[64] vec4)
-      this.vcbTmp = new Float32Array(256);                    // 4 bancos x 64 floats (uVCB[64] vec4)
+      // constantes como bits (uvec4): los enteros pequenos (1, 2, 6, 255...) pasados como float son desnormales y la GPU
+      // los deja en 0; el shader los compara y los usa de indice
+      this.cbTmp = new Uint32Array(256);                      // 4 bancos x 64 (uCB[64] uvec4)
+      this.vcbTmp = new Uint32Array(256);                     // 4 bancos x 64 (uVCB[64] uvec4)
       this.vbo = gl.createBuffer(); this.vboCap = 0;
       this.vao = gl.createVertexArray();
       gl.bindVertexArray(this.vao);
@@ -26170,6 +26222,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
           uVp0: gl.getUniformLocation(prog, 'uVp0'),
           uVp1: gl.getUniformLocation(prog, 'uVp1'),
           uCB: gl.getUniformLocation(prog, 'uCB'),
+          uLdc: gl.getUniformLocation(prog, 'uLdc'),
           uTex: [0, 1, 2, 3].map(i => gl.getUniformLocation(prog, 'uTex' + i))
         };
       } catch (err) {
@@ -26211,7 +26264,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
     drawFullGL (t, st, vp, tris, attrs, glslVs, glslFs, getTex, vcb, fcb, raster) {
       const vf = this._getVfProg(glslVs.glsl, glslFs.glsl);
       if (!vf) return false;
-      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey), nv = tris.length;
+      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey, t), nv = tris.length;
       this._zsync(e, t.zKey);
       if (!nv) return true;
       if (nv * 20 > this.vbufRaw.length) { let L = this.vbufRaw.length; while (L < nv * 20) L *= 2; this.vbufRaw = new Float32Array(L); }
@@ -26248,13 +26301,19 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (vf.uVp1) gl.uniform4f(vf.uVp1, vp[3], vp[4], vp[5], 2 / t.W);
       if (vf.uVCB && glslVs.cbList && glslVs.cbList.length && vcb && vcb.CF) {
         const L = glslVs.cbList;
-        for (let k = 0; k < L.length; k++) { const src = vcb.CF[L[k][0]]; this.vcbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
-        gl.uniform4fv(vf.uVCB, this.vcbTmp);
+        for (let k = 0; k < L.length; k++) { const src = vcb.CU[L[k][0]]; this.vcbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
+        gl.uniform4uiv(vf.uVCB, this.vcbTmp);
       }
       if (vf.uCB && glslFs.cbList && glslFs.cbList.length && fcb && fcb.CF) {
         const L = glslFs.cbList;
-        for (let k = 0; k < L.length; k++) { const src = fcb.CF[L[k][0]]; this.cbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
-        gl.uniform4fv(vf.uCB, this.cbTmp);
+        for (let k = 0; k < L.length; k++) { const src = fcb.CU[L[k][0]]; this.cbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
+        gl.uniform4uiv(vf.uCB, this.cbTmp);
+      }
+      if (vf.uLdc && glslFs.ldcBank >= 0 && fcb && fcb.CU) {   // LDC con indice: antes esta ruta no lo subia
+        const src = fcb.CU[glslFs.ldcBank];
+        if (!this.ldcTmp) this.ldcTmp = new Uint32Array(128);
+        if (src) this.ldcTmp.set(src.subarray(0, Math.min(128, src.length)), 0);
+        gl.uniform4uiv(vf.uLdc, this.ldcTmp);
       }
       for (let u = 0; u < glslFs.texSlots.length; u++) {
         gl.activeTexture(gl.TEXTURE0 + u);   // _uploadTex enlaza en la unidad activa: que sea esta y no pise la anterior
@@ -26310,10 +26369,14 @@ registerProcessor('ngbsn-out', NgbsnOut);
       }
       return z;
     }
-    _fbo (cpuAddr, W, H, zKey) {
+    _fbo (cpuAddr, W, H, zKey, t) {
       const gl = this.gl;
       let e = this.fbos.get(cpuAddr);
       if (e && e.W === W && e.H === H) {
+        // el mas usado al final: al llenarse se borra el que lleva mas tiempo sin dibujarse (Super Mario Sunshine usa 10
+        // destinos; con el orden de creacion se borraban los dos de la pantalla, los primeros en crearse, y salia negro)
+        if (t) e.t = t;
+        this.fbos.delete(cpuAddr); this.fbos.set(cpuAddr, e);
         if (zKey && e.zKey !== zKey) {                        // engancha la profundidad compartida de esa zeta
           const z = this._zbuf(zKey, W, H);
           gl.bindFramebuffer(gl.FRAMEBUFFER, e.fbo); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, z);
@@ -26325,6 +26388,8 @@ registerProcessor('ngbsn-out', NgbsnOut);
       if (e) { gl.deleteTexture(e.col); if (!e.zShared) gl.deleteRenderbuffer(e.dep); gl.deleteFramebuffer(e.fbo); this.fbos.delete(cpuAddr); }
       if (this.fbos.size >= 8) {
         const k0 = this.fbos.keys().next().value, old = this.fbos.get(k0);
+        // lo dibujado en WebGL se baja a la memoria antes de borrarlo: si la consola lo vuelve a leer, esta en la RAM
+        if (old.dirty && old.t) { try { if (!old.t.sp) old.t.sp = this.gpu.span(old.t.addr, old.t.lay.size); if (old.t.sp) this.syncTargetToRam(old.t); } catch (er) {} }
         gl.deleteTexture(old.col); if (!old.zShared) gl.deleteRenderbuffer(old.dep); gl.deleteFramebuffer(old.fbo); this.fbos.delete(k0);
       }
       const col = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, col);
@@ -26336,7 +26401,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
       const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, col, 0);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, dep);
-      e = { fbo, col, dep, W, H, dirty: true, zKey: zKey || null, zShared: !!zKey };
+      e = { fbo, col, dep, W, H, dirty: true, zKey: zKey || null, zShared: !!zKey, t: t || null };
       this.fbos.set(cpuAddr, e);
       return e;
     }
@@ -26397,7 +26462,11 @@ registerProcessor('ngbsn-out', NgbsnOut);
       // antes se usaba siempre la primera version y el mapa salia multiplicado por cero (negro)
       const gpu = this.gpu || (raster && raster.gpu);
       let stale = null;                                            // textura R8/RG8 cambiada: se reaprovecha (texSubImage2D) en vez de crear otra
-      if (e && gpu && gpu.writtenSince && tx.gva !== undefined && gpu.writtenSince(tx.gva, tx.bytes || 1, e.gen)) { if (e.raw) stale = e; else gl.deleteTexture(e.tex); this.texs.delete(key); e = null; }
+      let changed = !!(e && gpu && gpu.writtenSince && tx.gva !== undefined && gpu.writtenSince(tx.gva, tx.bytes || 1, e.gen));
+      // cambios hechos por la CPU (no los apunta markWrite): se mira la firma del contenido una vez por fotograma
+      const frameNo = this.stats.presents || 0;
+      if (e && !changed && e.chkF !== frameNo) { e.chkF = frameNo; const sg = nxTexSig(tx); if (sg !== e.sig) { changed = true; } }
+      if (changed) { if (e.raw) stale = e; else gl.deleteTexture(e.tex); this.texs.delete(key); e = null; }
       if (!e) {
         if (this.texs.size >= 256) {
           let drop = 64;
@@ -26413,7 +26482,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
           if (stale) {
             gl.bindTexture(gl.TEXTURE_2D, stale.tex);
             gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, raw.rg ? gl.RG : gl.RED, gl.UNSIGNED_BYTE, raw.data);
-            stale.gen = gpu ? (gpu.wgen || 0) : 0; stale.buf = raw.data;
+            stale.gen = gpu ? (gpu.wgen || 0) : 0; stale.buf = raw.data; stale.sig = nxTexSig(tx); stale.chkF = frameNo;
             this.texs.set(key, stale);
             return stale.tex;
           }
@@ -26425,7 +26494,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wm(tx.wrapV));
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, tx.magLinear ? gl.LINEAR : gl.NEAREST);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, tx.minLinear ? gl.LINEAR : gl.NEAREST);
-          e = { tex, W, H, gen: gpu ? (gpu.wgen || 0) : 0, raw: kind, buf: raw.data };
+          e = { tex, W, H, gen: gpu ? (gpu.wgen || 0) : 0, raw: kind, buf: raw.data, sig: nxTexSig(tx), chkF: frameNo };
           this.texs.set(key, e);
           return e.tex;
         }
@@ -26459,13 +26528,13 @@ registerProcessor('ngbsn-out', NgbsnOut);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wm(tx.wrapV));
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, tx.magLinear ? gl.LINEAR : gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, tx.minLinear ? gl.LINEAR : gl.NEAREST);
-        e = { tex, W, H, gen: gpu ? (gpu.wgen || 0) : 0 };
+        e = { tex, W, H, gen: gpu ? (gpu.wgen || 0) : 0, sig: nxTexSig(tx), chkF: frameNo };
         this.texs.set(key, e);
       }
       return e.tex;
     }
     clear (t, d, r, gg, b, a, z, sx0 = 0, sy0 = 0, sx1 = t.W, sy1 = t.H) {
-      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey);
+      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey, t);
       gl.bindFramebuffer(gl.FRAMEBUFFER, e.fbo);
       if (sx0 > 0 || sy0 > 0 || sx1 < t.W || sy1 < t.H) {
         gl.enable(gl.SCISSOR_TEST);
@@ -26499,7 +26568,7 @@ registerProcessor('ngbsn-out', NgbsnOut);
       gl.depthMask(true); gl.clearDepth(c.z); gl.clear(gl.DEPTH_BUFFER_BIT);
     }
     draw (t, st, vp, tris, fetch, meta, getTex, fcb, raster) {
-      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey);
+      const gl = this.gl, e = this._fbo(t.cpuAddr, t.W, t.H, t.zKey, t);
       this._zsync(e, t.zKey);
       const nv = tris.length;
       if (!nv) return true;
@@ -26565,14 +26634,14 @@ registerProcessor('ngbsn-out', NgbsnOut);
         if (this._curProg !== glslProg.prog) { gl.useProgram(glslProg.prog); this._curProg = glslProg.prog; }
         if (glslProg.uCB && meta.glslFs.cbList && meta.glslFs.cbList.length && fcb && fcb.CF) {
           const L = meta.glslFs.cbList;
-          for (let k = 0; k < L.length; k++) { const src = fcb.CF[L[k][0]]; this.cbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
-          gl.uniform4fv(glslProg.uCB, this.cbTmp);
+          for (let k = 0; k < L.length; k++) { const src = fcb.CU[L[k][0]]; this.cbTmp[k] = src ? (src[L[k][1]] || 0) : 0; }
+          gl.uniform4uiv(glslProg.uCB, this.cbTmp);
         }
-        if (glslProg.uLdc && meta.glslFs.ldcBank >= 0 && fcb && fcb.CF) {
-          const src = fcb.CF[meta.glslFs.ldcBank];
-          if (!this.ldcTmp) this.ldcTmp = new Float32Array(128);
+        if (glslProg.uLdc && meta.glslFs.ldcBank >= 0 && fcb && fcb.CU) {
+          const src = fcb.CU[meta.glslFs.ldcBank];
+          if (!this.ldcTmp) this.ldcTmp = new Uint32Array(128);
           if (src) this.ldcTmp.set(src.subarray(0, Math.min(128, src.length)), 0);
-          gl.uniform4fv(glslProg.uLdc, this.ldcTmp);
+          gl.uniform4uiv(glslProg.uLdc, this.ldcTmp);
         }
         const slots = meta.glslFs.texSlots;
         for (let u = 0; u < slots.length; u++) {
@@ -39198,6 +39267,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // una version nueva (al acabar la animacion de entrada) y siempre con la insignia de debajo del logo.
   const NGBSN_VERSION = NGBSN_ENGINE_VERSION;
   const NGBSN_CHANGELOG = [
+    { v: '7.52', f: '13-12-2026', t: 'Switch: colores de Sunshine y Mario 64 con WebGL', i: [
+      'Video de la intro de Super Mario Sunshine con sus colores en WebGL y en software (antes salia negro, rosa y blanco o gris).',
+      'Titulo de Mario 64 bien en WebGL: los numeros enteros pequenos de los shaders ya no se convierten en 0 en la tarjeta grafica.',
+      'Dos instrucciones de los shaders de la Switch se leen ahora completas: la multiplicacion de 16 bits (XMAD) y el paso de entero a decimal (I2F).',
+      'WebGL: limitar la profundidad como la consola, volver a subir texturas que cambia la CPU y no perder dibujos cuando hay muchos destinos.'] },
     { v: '7.51', f: '08-12-2026', t: 'Switch: Mario 64 y Sunshine (3D All-Stars)', i: [
       'Logo de Super Mario Sunshine entero: un tipo de dibujo con indices se leia como si no los tuviera.',
       'Cara de Mario 64 entera en software: la profundidad se guardaba segun el tamano de la imagen y no se borraba bien.',
